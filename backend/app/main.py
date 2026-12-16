@@ -20,8 +20,8 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
 
-# Only 1m candles are stored until the candle aggregator milestone.
-Interval = Literal["1m"]
+# Aggregated intervals are populated by data_pipeline/processors/candle_aggregator.py
+Interval = Literal["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
 SYMBOL_RE = r"^[A-Za-z0-9]{3,20}$"
 HEARTBEAT_SECONDS = 15
 
