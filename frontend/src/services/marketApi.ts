@@ -1,5 +1,7 @@
+import type { ChartDrawing } from "../types/drawings";
 import type { Asset, CandleBar, CandleInterval, HealthResponse, Ticker24h } from "../types/market";
 import type { SavedIndicator } from "../types/pine";
+import type { DemoTradeRow } from "../utils/demoTrades";
 
 const API_URL = ((import.meta.env.VITE_API_URL as string | undefined) ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
 const LIVE_WS_SOURCE = (import.meta.env.VITE_LIVE_WS_SOURCE as string | undefined) ?? "backend";
@@ -126,5 +128,105 @@ export async function deleteIndicator(id: string): Promise<void> {
   });
   if (!response.ok) {
     throw new Error(`Unable to delete indicator (${response.status})`);
+  }
+}
+
+// Persisted chart drawings & demo trades API
+export interface RemoteDrawingRecord {
+  id: string;
+  symbol: string;
+  drawing_type: string;
+  payload: ChartDrawing;
+}
+
+export async function listDrawings(symbol?: string): Promise<RemoteDrawingRecord[]> {
+  const qs = symbol ? `?symbol=${encodeURIComponent(symbol.toUpperCase())}` : "";
+  const response = await fetch(`${API_URL}/api/v1/drawings${qs}`);
+  if (!response.ok) {
+    throw new Error(`Unable to load drawings (${response.status})`);
+  }
+  return (await response.json()) as RemoteDrawingRecord[];
+}
+
+export async function upsertDrawing(symbol: string, drawing: ChartDrawing): Promise<void> {
+  const response = await fetch(`${API_URL}/api/v1/drawings/${encodeURIComponent(drawing.id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      symbol: symbol.toUpperCase(),
+      drawing_type: drawing.type,
+      payload: drawing,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to save drawing (${response.status})`);
+  }
+}
+
+export async function bulkUpsertDrawings(
+  items: Array<{ symbol: string; drawing: ChartDrawing }>
+): Promise<void> {
+  if (items.length === 0) return;
+  const response = await fetch(`${API_URL}/api/v1/drawings/bulk`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      drawings: items.map(({ symbol, drawing }) => ({
+        id: drawing.id,
+        symbol: symbol.toUpperCase(),
+        drawing_type: drawing.type,
+        payload: drawing,
+      })),
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to sync drawings (${response.status})`);
+  }
+}
+
+export async function deleteDrawingApi(id: string): Promise<void> {
+  const response = await fetch(`${API_URL}/api/v1/drawings/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Unable to delete drawing (${response.status})`);
+  }
+}
+
+export async function clearSymbolDrawingsApi(symbol: string): Promise<void> {
+  const response = await fetch(
+    `${API_URL}/api/v1/drawings?symbol=${encodeURIComponent(symbol.toUpperCase())}`,
+    { method: "DELETE" }
+  );
+  if (!response.ok) {
+    throw new Error(`Unable to clear drawings (${response.status})`);
+  }
+}
+
+export async function syncDemoTradesApi(trades: DemoTradeRow[]): Promise<void> {
+  if (trades.length === 0) return;
+  const response = await fetch(`${API_URL}/api/v1/demo-trades/sync`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      trades: trades.map((t) => ({
+        drawing_id: t.id,
+        symbol: t.symbol.toUpperCase(),
+        side: t.side,
+        status: t.status,
+        entry_time: Math.floor(t.entryTime),
+        entry_price: t.entryPrice,
+        stop_price: t.stopPrice,
+        target_price: t.targetPrice,
+        exit_price: t.exitPrice,
+        stake_usd: t.stakeUsd,
+        rr: t.rr,
+        pnl_pct: t.pnlPct,
+        pnl_usd: t.pnlUsd,
+      })),
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to sync demo trades (${response.status})`);
   }
 }

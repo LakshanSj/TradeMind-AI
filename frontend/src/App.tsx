@@ -9,11 +9,23 @@ import PineTerminal, { type PineDraft } from "./components/PineTerminal";
 import SymbolSearchModal from "./components/SymbolSearchModal";
 import TopToolbar from "./components/TopToolbar";
 import WatchlistSidebar from "./components/WatchlistSidebar";
-import { readStoredDrawings, removeStoredDrawing, useDrawings } from "./hooks/useDrawings";
+import {
+  readStoredDrawings,
+  removeStoredDrawing,
+  useDrawings,
+  writeStoredDrawings,
+} from "./hooks/useDrawings";
 import { useIndicators } from "./hooks/useIndicators";
 import { useMarketStreams } from "./hooks/useMarketStreams";
 import { STARTER_PINE_TEMPLATE } from "./pine";
-import { getCandles, getHealth } from "./services/marketApi";
+import {
+  bulkUpsertDrawings,
+  deleteDrawingApi,
+  getCandles,
+  getHealth,
+  listDrawings,
+  syncDemoTradesApi,
+} from "./services/marketApi";
 import { DRAWING_COLORS } from "./types/drawings";
 import {
   INTERVAL_SECONDS,
@@ -90,8 +102,10 @@ export default function App() {
   const [drawerHeight, setDrawerHeight] = useState<number>(300);
   const [demoStakeUsd, setDemoStakeUsd] = useState<number>(loadDemoStake);
   const [drawingsVersion, setDrawingsVersion] = useState<number>(0);
+  const [remoteHydrateVersion, setRemoteHydrateVersion] = useState<number>(0);
   const outcomeCacheRef = useRef<DemoTradeOutcomeCache>(loadDemoOutcomes());
   const pendingSelectDrawingIdRef = useRef<string | null>(null);
+  const lastSyncedTradesSigRef = useRef<string>("");
 
   const [symbolModalOpen, setSymbolModalOpen] = useState<boolean>(false);
   const [indicatorsModalOpen, setIndicatorsModalOpen] = useState<boolean>(false);
@@ -135,7 +149,50 @@ export default function App() {
     clearDrawings,
     undo,
     redo,
-  } = useDrawings(symbol);
+  } = useDrawings(symbol, remoteHydrateVersion);
+
+  // Hydrate drawings across all watchlist coins from Postgres/Neon once on app startup
+  // (also migrates any pre-existing localStorage drawings into the database)
+  useEffect(() => {
+    let active = true;
+    listDrawings()
+      .then((records) => {
+        if (!active) return;
+        const remoteBySym: Record<string, typeof drawings> = {};
+        for (const s of SYMBOLS) remoteBySym[s] = [];
+        for (const rec of records) {
+          const sym = rec.symbol.toUpperCase();
+          if (!remoteBySym[sym]) remoteBySym[sym] = [];
+          remoteBySym[sym].push(rec.payload);
+        }
+
+        const toUpload: Array<{ symbol: string; drawing: (typeof drawings)[number] }> = [];
+        for (const s of SYMBOLS) {
+          const remoteList = remoteBySym[s] ?? [];
+          const remoteIds = new Set(remoteList.map((d) => d.id));
+          const localList = readStoredDrawings(s);
+          const localOnly = localList.filter((d) => !remoteIds.has(d.id));
+          for (const d of localOnly) toUpload.push({ symbol: s, drawing: d });
+          writeStoredDrawings(s, [...remoteList, ...localOnly]);
+        }
+
+        if (toUpload.length > 0) {
+          void bulkUpsertDrawings(toUpload).catch(() => {
+            // Keep localStorage cache intact if upload fails
+          });
+        }
+
+        setDrawingsVersion((v) => v + 1);
+        setRemoteHydrateVersion((v) => v + 1);
+      })
+      .catch(() => {
+        // Offline / backend unavailable — localStorage cache remains active
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const pineCandles = useMemo<PineCandle[]>(
     () =>
@@ -272,10 +329,36 @@ export default function App() {
       } else {
         removeStoredDrawing(trade.symbol, trade.id);
         setDrawingsVersion((v) => v + 1);
+        void deleteDrawingApi(trade.id).catch(() => {
+          // Offline fallback: already removed locally
+        });
       }
     },
     [symbol, removeDrawing]
   );
+
+  // Sync evaluated Demo Trades to Postgres/Neon (debounced, skips unchanged snapshots)
+  useEffect(() => {
+    if (allDemoTrades.length === 0) {
+      lastSyncedTradesSigRef.current = "";
+      return;
+    }
+    const sig = allDemoTrades
+      .map(
+        (t) =>
+          `${t.id}:${t.status}:${t.exitPrice.toFixed(6)}:${t.entryPrice.toFixed(6)}:${t.stopPrice.toFixed(6)}:${t.targetPrice.toFixed(6)}:${t.stakeUsd}`
+      )
+      .join("|");
+    if (sig === lastSyncedTradesSigRef.current) return;
+
+    const timerId = window.setTimeout(() => {
+      lastSyncedTradesSigRef.current = sig;
+      void syncDemoTradesApi(allDemoTrades).catch(() => {
+        lastSyncedTradesSigRef.current = "";
+      });
+    }, 1500);
+    return () => window.clearTimeout(timerId);
+  }, [allDemoTrades]);
 
   const {
     savedIndicators,
