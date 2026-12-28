@@ -602,6 +602,9 @@ export default function ChartWorkspace({
         borderColor: "#2a2e39",
         timeVisible: true,
         secondsVisible: false,
+        barSpacing: 9,
+        minBarSpacing: 2,
+        rightOffset: 8,
       },
       rightPriceScale: {
         borderColor: "#2a2e39",
@@ -941,6 +944,27 @@ export default function ChartWorkspace({
           newFrom = centerIdx - bars / 2;
           newTo = centerIdx + bars / 2;
         }
+        chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
+        try {
+          isSyncingFromChildRef.current = true;
+          chartRef.current?.timeScale().setVisibleLogicalRange({
+            from: newFrom as Logical,
+            to: newTo as Logical,
+          });
+          window.requestAnimationFrame(() => {
+            isSyncingFromChildRef.current = false;
+          });
+        } catch {
+          isSyncingFromChildRef.current = false;
+          chartRef.current?.timeScale().fitContent();
+        }
+      } else if (n > 0) {
+        const chartW = lastSizeRef.current.w || containerRef.current?.clientWidth || 960;
+        const idealBars = Math.max(40, Math.min(130, Math.floor((chartW - 82) / 9)));
+        const rightOffset = chartW < 640 ? 5 : 8;
+        const lastIdx = n - 1;
+        const newTo = lastIdx + rightOffset;
+        const newFrom = Math.max(-2, newTo - Math.min(n + rightOffset, idealBars));
         chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
         try {
           isSyncingFromChildRef.current = true;
