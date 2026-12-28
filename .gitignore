@@ -18,3 +18,4 @@ mlruns/
 *.pkl
 models/
 data/
+.neon

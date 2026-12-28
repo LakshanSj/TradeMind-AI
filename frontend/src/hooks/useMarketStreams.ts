@@ -16,6 +16,33 @@ function isKlineEvent(msg: MarketSocketMessage): msg is LiveKlineEvent {
   return msg.type !== "heartbeat" && "close" in msg;
 }
 
+function parseSocketMessage(raw: unknown): MarketSocketMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+
+  // Direct Binance kline stream payload: { e: "kline", s, E, k: { t, T, i, o, h, l, c, v, n, x } }
+  if (obj.e === "kline" && obj.k && typeof obj.k === "object") {
+    const k = obj.k as Record<string, unknown>;
+    return {
+      type: "kline",
+      symbol: String(k.s ?? obj.s ?? "").toUpperCase(),
+      interval: String(k.i ?? "1m"),
+      open_time: Number(k.t),
+      close_time: Number(k.T),
+      open: Number(k.o),
+      high: Number(k.h),
+      low: Number(k.l),
+      close: Number(k.c),
+      volume: Number(k.v),
+      trade_count: Number(k.n ?? 0),
+      is_closed: Boolean(k.x),
+      event_time: obj.E !== undefined ? Number(obj.E) : null,
+    };
+  }
+
+  return obj as unknown as MarketSocketMessage;
+}
+
 function emptyMarketState(symbol: string): SymbolMarketState {
   return {
     symbol,
@@ -163,7 +190,8 @@ export function useMarketStreams(symbols: readonly string[]) {
       ws.onmessage = (event) => {
         if (!active) return;
         try {
-          const parsed = JSON.parse(event.data as string) as MarketSocketMessage;
+          const parsed = parseSocketMessage(JSON.parse(event.data as string));
+          if (!parsed) return;
           const now = Date.now();
           lastSeenRef.current[symbol] = now;
           if (isKlineEvent(parsed)) {

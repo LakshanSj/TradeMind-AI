@@ -1,7 +1,10 @@
 import type { Asset, CandleBar, CandleInterval, HealthResponse, Ticker24h } from "../types/market";
 import type { SavedIndicator } from "../types/pine";
 
-const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://127.0.0.1:8000";
+const API_URL = ((import.meta.env.VITE_API_URL as string | undefined) ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+const LIVE_WS_SOURCE = (import.meta.env.VITE_LIVE_WS_SOURCE as string | undefined) ?? "backend";
+
+export const isDirectBinanceWs = LIVE_WS_SOURCE === "binance";
 
 function toWsBaseUrl(httpUrl: string): string {
   if (httpUrl.startsWith("https://")) {
@@ -58,6 +61,9 @@ export async function getCandles(
 }
 
 export function createMarketSocket(symbol: string): WebSocket {
+  if (isDirectBinanceWs) {
+    return new WebSocket(`wss://stream.binance.com:9443/ws/${encodeURIComponent(symbol.toLowerCase())}@kline_1m`);
+  }
   const wsBase = toWsBaseUrl(API_URL);
   return new WebSocket(`${wsBase}/ws/v1/market/${encodeURIComponent(symbol)}`);
 }

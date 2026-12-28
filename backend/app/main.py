@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -27,8 +28,9 @@ from app.pine_routes import router as pine_router
 logger = logging.getLogger("trademind.api")
 
 DATABASE_URL = os.environ["DATABASE_URL"]
-REDIS_URL = os.environ["REDIS_URL"]
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+FRONTEND_ORIGIN_REGEX = os.getenv("FRONTEND_ORIGIN_REGEX", "").strip()
 
 Interval = Literal["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"]
 SYMBOL_RE = r"^[A-Za-z0-9]{3,20}$"
@@ -36,6 +38,42 @@ HEARTBEAT_SECONDS = 15
 DEFAULT_WATCHLIST = ["BTCUSDT", "ETHUSDT", "ENAUSDT", "BNBUSDT", "XRPUSDT"]
 TICKERS_CACHE_KEY = "market:tickers:24h"
 TICKERS_CACHE_TTL_SEC = 15
+
+BOOTSTRAP_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS assets (
+    id          SERIAL PRIMARY KEY,
+    exchange    VARCHAR(30) NOT NULL,
+    symbol      VARCHAR(30) NOT NULL,
+    base_asset  VARCHAR(20) NOT NULL,
+    quote_asset VARCHAR(20) NOT NULL,
+    is_active   BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (exchange, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS candles (
+    asset_id     INTEGER NOT NULL REFERENCES assets(id),
+    interval     VARCHAR(10) NOT NULL,
+    open_time    TIMESTAMPTZ NOT NULL,
+    close_time   TIMESTAMPTZ NOT NULL,
+    open         DOUBLE PRECISION NOT NULL,
+    high         DOUBLE PRECISION NOT NULL,
+    low          DOUBLE PRECISION NOT NULL,
+    close        DOUBLE PRECISION NOT NULL,
+    volume       DOUBLE PRECISION NOT NULL,
+    quote_volume DOUBLE PRECISION,
+    trade_count  INTEGER,
+    PRIMARY KEY (asset_id, interval, open_time),
+    CHECK (high >= low),
+    CHECK (high >= GREATEST(open, close)),
+    CHECK (low <= LEAST(open, close)),
+    CHECK (volume >= 0),
+    CHECK (close_time > open_time)
+);
+
+CREATE INDEX IF NOT EXISTS idx_candles_asset_interval_time
+    ON candles (asset_id, interval, open_time DESC);
+"""
 
 BOOTSTRAP_ASSETS_SQL = """
 INSERT INTO assets (exchange, symbol, base_asset, quote_asset, is_active) VALUES
@@ -74,9 +112,10 @@ ON CONFLICT (asset_id, interval, open_time) DO NOTHING
 
 
 async def _bootstrap_db(pool: asyncpg.Pool) -> None:
-    """Idempotently ensure target coins and pine_indicators table exist."""
+    """Idempotently ensure core tables, target coins, and pine_indicators exist."""
     try:
         async with pool.acquire() as conn:
+            await conn.execute(BOOTSTRAP_SCHEMA_SQL)
             await conn.execute(BOOTSTRAP_ASSETS_SQL)
             await conn.execute(BOOTSTRAP_INDICATORS_SQL)
     except Exception:
@@ -85,15 +124,19 @@ async def _bootstrap_db(pool: asyncpg.Pool) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=10, command_timeout=30)
-    app.state.redis = redis.from_url(REDIS_URL, decode_responses=True)
+    app.state.db = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=30)
+    app.state.redis: redis.Redis | None = (
+        redis.from_url(REDIS_URL, decode_responses=True) if REDIS_URL else None
+    )
+    app.state.tickers_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     app.state.http = httpx.AsyncClient(timeout=15.0)
     await _bootstrap_db(app.state.db)
     try:
         yield
     finally:
         await app.state.http.aclose()
-        await app.state.redis.aclose()
+        if app.state.redis is not None:
+            await app.state.redis.aclose()
         await app.state.db.close()
 
 
@@ -104,10 +147,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-cors_origins = list(dict.fromkeys([FRONTEND_ORIGIN, "http://localhost:5173", "http://127.0.0.1:5173"]))
+parsed_origins = [o.strip() for o in FRONTEND_ORIGIN.split(",") if o.strip()]
+cors_origins = list(dict.fromkeys([*parsed_origins, "http://localhost:5173", "http://127.0.0.1:5173"]))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
+    allow_origin_regex=FRONTEND_ORIGIN_REGEX or None,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -129,18 +174,22 @@ async def root() -> dict:
 
 @app.get("/api/v1/health")
 async def health() -> dict:
-    db_ok = redis_ok = False
+    db_ok = False
+    redis_ok: bool | None = None
     try:
         async with app.state.db.acquire() as conn:
             await conn.fetchval("SELECT 1")
         db_ok = True
     except Exception:
         logger.exception("DB health check failed")
-    try:
-        redis_ok = bool(await app.state.redis.ping())
-    except Exception:
-        logger.exception("Redis health check failed")
-    return {"status": "healthy" if db_ok and redis_ok else "degraded", "database": db_ok, "redis": redis_ok}
+    if app.state.redis is not None:
+        try:
+            redis_ok = bool(await app.state.redis.ping())
+        except Exception:
+            redis_ok = False
+            logger.exception("Redis health check failed")
+    healthy = db_ok and (redis_ok is not False)
+    return {"status": "healthy" if healthy else "degraded", "database": db_ok, "redis": redis_ok if redis_ok is not None else False}
 
 
 @app.get("/api/v1/assets")
@@ -155,22 +204,30 @@ async def list_assets() -> list[dict]:
 
 @app.get("/api/v1/market/tickers")
 async def get_market_tickers() -> list[dict]:
-    """24h ticker summary for active Binance symbols (Redis-cached 15s)."""
-    try:
-        cached = await app.state.redis.get(TICKERS_CACHE_KEY)
-        if cached:
-            return json.loads(cached)
-    except Exception:
-        logger.warning("Redis cache read failed for tickers")
+    """24h ticker summary for active Binance symbols (Redis-cached 15s, or in-memory when Redis is unset)."""
+    if app.state.redis is not None:
+        try:
+            cached = await app.state.redis.get(TICKERS_CACHE_KEY)
+            if cached:
+                return json.loads(cached)
+        except Exception:
+            logger.warning("Redis cache read failed for tickers")
+    else:
+        cache = app.state.tickers_cache
+        if cache["data"] is not None and (time.monotonic() - cache["ts"]) < TICKERS_CACHE_TTL_SEC:
+            return cache["data"]
 
     symbols = await _active_symbols_list()
     try:
         tickers = await fetch_binance_tickers_24h(app.state.http, symbols)
         if tickers:
-            try:
-                await app.state.redis.setex(TICKERS_CACHE_KEY, TICKERS_CACHE_TTL_SEC, json.dumps(tickers))
-            except Exception:
-                logger.warning("Redis cache write failed for tickers")
+            if app.state.redis is not None:
+                try:
+                    await app.state.redis.setex(TICKERS_CACHE_KEY, TICKERS_CACHE_TTL_SEC, json.dumps(tickers))
+                except Exception:
+                    logger.warning("Redis cache write failed for tickers")
+            else:
+                app.state.tickers_cache = {"ts": time.monotonic(), "data": tickers}
             return tickers
     except Exception as exc:
         logger.warning("Binance 24h ticker fetch failed; falling back to DB: %s", exc)
@@ -332,6 +389,9 @@ async def _active_symbols() -> set[str]:
 async def market_stream(websocket: WebSocket, symbol: str) -> None:
     """Relays live Redis ticks (including unclosed candles: check `is_closed`).
     Sends {"type":"heartbeat"} when idle so clients can detect stale feeds."""
+    if app.state.redis is None:
+        await websocket.close(code=1013, reason="Redis stream not configured; use VITE_LIVE_WS_SOURCE=binance")
+        return
     symbol = symbol.upper()
     if not re.fullmatch(SYMBOL_RE, symbol) or symbol not in await _active_symbols():
         await websocket.close(code=1008)

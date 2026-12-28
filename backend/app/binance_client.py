@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
@@ -13,8 +14,10 @@ import httpx
 
 logger = logging.getLogger("trademind.binance_client")
 
-BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
-BINANCE_TICKER_24H_URL = "https://api.binance.com/api/v3/ticker/24hr"
+# data-api.binance.vision serves public spot klines/tickers without US geo-blocks (HTTP 451)
+BINANCE_API_BASE = os.getenv("BINANCE_API_BASE", "https://data-api.binance.vision").rstrip("/")
+BINANCE_KLINES_URL = f"{BINANCE_API_BASE}/api/v3/klines"
+BINANCE_TICKER_24H_URL = f"{BINANCE_API_BASE}/api/v3/ticker/24hr"
 
 INTERVAL_SECONDS: dict[str, int] = {
     "1m": 60,
