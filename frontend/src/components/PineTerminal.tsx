@@ -567,7 +567,9 @@ export default function PineTerminal({
                       <span>
                         Compiled OK — &ldquo;{runResult.title}&rdquo; ({runResult.overlay ? "Overlay" : "Separate Pane"}) ·{" "}
                         {runResult.plots.length} plot(s), {runResult.hlines.length} hline(s),{" "}
-                        {runResult.markers.length} marker(s) · {runResult.barCount} bars in{" "}
+                        {runResult.markers.length} marker(s), {runResult.boxes.length} box(es),{" "}
+                        {runResult.lines.length} line(s), {runResult.labels.length} label(s),{" "}
+                        {runResult.tables.length} table(s) · {runResult.barCount} bars in{" "}
                         {runResult.executionMs}ms
                       </span>
                     </div>

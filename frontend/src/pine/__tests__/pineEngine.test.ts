@@ -217,3 +217,96 @@ plot(x)
   assert.equal(res.ok, false);
   assert.ok(res.diagnostics.some((d) => d.message.toLowerCase().includes("limit")));
 });
+
+test("Pine v6 CIE-style strategy with UDTs, generic arrays, drawings, and dashboard table", () => {
+  const code = `//@version=6
+strategy(
+     title = "CIE v3 Test",
+     shorttitle = "CIE",
+     overlay = true,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.05)
+
+int i_start = input.time(timestamp("2022-01-01 00:00 +0000"), "Start")
+string i_tf = input.timeframe("240", "Conf TF")
+
+type SrZone
+    float top
+    float bottom
+    float mid
+    int   startBar
+    int   touches
+    bool  broken
+
+type FvgZone
+    float top
+    float bottom
+    int   dir
+
+f_htfBias() =>
+    float e50 = ta.ema(close, 20)
+    [close[1], e50[1]]
+
+[cfClose, cfEma] = request.security(syminfo.tickerid, i_tf, f_htfBias(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+int tfSec = nz(timeframe.in_seconds(timeframe.period), 0)
+float plVal = ta.pivotlow(low, 3, 3)
+
+var array<SrZone> zones = array.new<SrZone>()
+var array<box> boxes = array.new<box>()
+var line ln = na
+var label lb = na
+var table dash = table.new(position.top_right, 2, 4, border_color = color.rgb(51, 65, 85))
+
+if not na(plVal) and barstate.isconfirmed
+    array.push(zones, SrZone.new(plVal + 1.0, plVal - 1.0, plVal, bar_index - 3, 1, false))
+
+if array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        SrZone z = array.get(zones, i)
+        if close < z.bottom
+            z.broken := true
+        else if low <= z.top and high >= z.bottom
+            z.touches += 1
+
+if barstate.islast or barstate.islastconfirmedhistory
+    if array.size(boxes) > 0
+        for i = array.size(boxes) - 1 to 0
+            box.delete(array.get(boxes, i))
+        array.clear(boxes)
+    if array.size(zones) > 0
+        SrZone z0 = array.get(zones, 0)
+        box b = box.new(z0.startBar, z0.top, bar_index + 5, z0.bottom, border_color = #0ea5e9, bgcolor = color.new(#0ea5e9, 85), text = "SUP", text_halign = text.align_right)
+        array.push(boxes, b)
+    if na(ln)
+        ln := line.new(bar_index - 10, close, bar_index + 5, close, color = #089981, style = line.style_dashed, width = 2)
+    else
+        line.set_y2(ln, close + 1.0)
+    if na(lb)
+        lb := label.new(bar_index + 5, close, "TGT", style = label.style_label_left, color = #089981, textcolor = color.white)
+    else
+        label.set_xy(lb, bar_index + 5, close)
+    table.clear(dash, 0, 0, 1, 3)
+    table.cell(dash, 0, 0, "Symbol", bgcolor = #1e293b, text_color = #94a3b8, text_halign = text.align_left)
+    table.cell(dash, 1, 0, syminfo.ticker, bgcolor = #0f172a, text_color = #f1f5f9, text_halign = text.align_right)
+    table.cell(dash, 0, 1, "HTF", bgcolor = #1e293b, text_color = #94a3b8, text_halign = text.align_left)
+    table.cell(dash, 1, 1, na(cfEma) ? "na" : str.tostring(cfEma, format.mintick), bgcolor = #0f172a, text_color = #f1f5f9, text_halign = text.align_right)
+    table.cell(dash, 0, 2, "Sec", bgcolor = #1e293b, text_color = #94a3b8, text_halign = text.align_left)
+    table.cell(dash, 1, 2, str.tostring(tfSec), bgcolor = #0f172a, text_color = #f1f5f9, text_halign = text.align_right)
+
+if barstate.isconfirmed
+    alert("CIE", alert.freq_once_per_bar_close)
+`;
+  const res = compileAndRunPine(code, SAMPLE_CANDLES.slice(0, 80), {}, { symbol: "BTCUSDT", interval: "1h" });
+  assert.equal(
+    res.ok,
+    true,
+    `CIE v3 test failed: ${res.diagnostics.map((d) => d.message).join("; ")}`
+  );
+  assert.equal(res.diagnostics.filter((d) => d.severity === "error").length, 0);
+  assert.ok(res.boxes.length >= 1, "Expected at least one box");
+  assert.equal(res.lines.length, 1, "Expected one line");
+  assert.equal(res.labels.length, 1, "Expected one label");
+  assert.equal(res.tables.length, 1, "Expected one dashboard table");
+  assert.equal(res.tables[0].cells.length, 6, "Expected 6 table cells");
+});
+

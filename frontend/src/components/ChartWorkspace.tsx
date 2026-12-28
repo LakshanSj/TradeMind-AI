@@ -11,6 +11,7 @@ import {
   type IPriceLine,
   type ISeriesApi,
   type LineWidth,
+  type Logical,
   type LogicalRange,
   type MouseEventParams,
   type SeriesMarker,
@@ -27,7 +28,14 @@ import {
   type DrawingTool,
   type LiveKlineEvent,
 } from "../types/market";
-import type { ActiveChartIndicator, PinePlotOutput } from "../types/pine";
+import type {
+  ActiveChartIndicator,
+  PineBoxOutput,
+  PineLabelOutput,
+  PineLineOutput,
+  PinePlotOutput,
+  PineTableOutput,
+} from "../types/pine";
 import IndicatorPane from "./IndicatorPane";
 
 interface DrawingPoint {
@@ -225,6 +233,7 @@ export default function ChartWorkspace({
   const [measure, setMeasure] = useState<MeasureResult | null>(null);
   const [syncRange, setSyncRange] = useState<LogicalRange | null>(null);
   const [pendingHint, setPendingHint] = useState<string | null>(null);
+  const [drawTick, setDrawTick] = useState<number>(0);
 
   activeToolRef.current = activeTool;
   intervalSecRef.current = INTERVAL_SECONDS[interval];
@@ -233,6 +242,23 @@ export default function ChartWorkspace({
     () => activeIndicators.filter((ind) => (ind.result?.overlay ?? true) === true),
     [activeIndicators]
   );
+
+  const overlayDrawings = useMemo(() => {
+    const boxes: PineBoxOutput[] = [];
+    const lines: PineLineOutput[] = [];
+    const labels: PineLabelOutput[] = [];
+    const tables: PineTableOutput[] = [];
+    for (const ind of overlayIndicators) {
+      if (!ind.visible || !ind.result) continue;
+      boxes.push(...ind.result.boxes);
+      lines.push(...ind.result.lines);
+      labels.push(...ind.result.labels);
+      for (const tbl of ind.result.tables) {
+        if (tbl.cells.length > 0) tables.push(tbl);
+      }
+    }
+    return { boxes, lines, labels, tables };
+  }, [overlayIndicators]);
 
   const paneIndicators = useMemo(
     () => activeIndicators.filter((ind) => ind.result !== null && ind.result.overlay === false),
@@ -312,6 +338,7 @@ export default function ChartWorkspace({
     const handleRangeChange = (range: LogicalRange | null) => {
       if (!range) return;
       setSyncRange(range);
+      setDrawTick((n) => n + 1);
       if (
         range.from < 5 &&
         !isFetchingOlderRef.current &&
@@ -332,6 +359,7 @@ export default function ChartWorkspace({
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
           chart.applyOptions({ width, height });
+          setDrawTick((n) => n + 1);
         }
       }
     });
@@ -866,6 +894,54 @@ export default function ChartWorkspace({
       ? ((displayOhlc.close - displayOhlc.open) / displayOhlc.open) * 100
       : null;
 
+  const projectedDrawings = useMemo(() => {
+    const chart = chartRef.current;
+    const main = mainSeriesRef.current;
+    if (!chart || !main || (overlayDrawings.boxes.length === 0 && overlayDrawings.lines.length === 0 && overlayDrawings.labels.length === 0)) {
+      return { boxes: [], lines: [], labels: [] };
+    }
+    // Depend on drawTick & overlayIndicators so pan/zoom/resize re-projects cleanly
+    void drawTick;
+    const ts = chart.timeScale();
+
+    const boxes = overlayDrawings.boxes
+      .map((b) => {
+        const x1 = ts.logicalToCoordinate(b.left as Logical);
+        const x2 = ts.logicalToCoordinate(b.right as Logical);
+        const y1 = main.priceToCoordinate(b.top);
+        const y2 = main.priceToCoordinate(b.bottom);
+        if (x1 === null || x2 === null || y1 === null || y2 === null) return null;
+        const left = Math.min(x1, x2);
+        const top = Math.min(y1, y2);
+        const width = Math.max(1, Math.abs(x2 - x1));
+        const height = Math.max(1, Math.abs(y2 - y1));
+        return { ...b, sx: left, sy: top, sw: width, sh: height };
+      })
+      .filter((x): x is PineBoxOutput & { sx: number; sy: number; sw: number; sh: number } => x !== null);
+
+    const lines = overlayDrawings.lines
+      .map((l) => {
+        const x1 = ts.logicalToCoordinate(l.x1 as Logical);
+        const x2 = ts.logicalToCoordinate(l.x2 as Logical);
+        const y1 = main.priceToCoordinate(l.y1);
+        const y2 = main.priceToCoordinate(l.y2);
+        if (x1 === null || x2 === null || y1 === null || y2 === null) return null;
+        return { ...l, sx1: Number(x1), sy1: Number(y1), sx2: Number(x2), sy2: Number(y2) };
+      })
+      .filter((x): x is PineLineOutput & { sx1: number; sy1: number; sx2: number; sy2: number } => x !== null);
+
+    const labels = overlayDrawings.labels
+      .map((lb) => {
+        const x = ts.logicalToCoordinate(lb.x as Logical);
+        const y = main.priceToCoordinate(lb.y);
+        if (x === null || y === null) return null;
+        return { ...lb, sx: Number(x), sy: Number(y) };
+      })
+      .filter((x): x is PineLabelOutput & { sx: number; sy: number } => x !== null);
+
+    return { boxes, lines, labels };
+  }, [overlayDrawings, drawTick]);
+
   return (
     <div className="tv-chart-workspace">
       <div className="tv-main-chart-wrap">
@@ -990,6 +1066,123 @@ export default function ChartWorkspace({
           ref={containerRef}
           className={`tv-main-canvas ${activeTool !== "cursor" ? "drawing-cursor" : ""}`}
         />
+
+        {/* Synchronized Pine v6 drawing overlay (boxes, lines, labels) */}
+        {(projectedDrawings.boxes.length > 0 ||
+          projectedDrawings.lines.length > 0 ||
+          projectedDrawings.labels.length > 0) && (
+          <svg className="tv-pine-svg-overlay" aria-hidden="true">
+            {projectedDrawings.boxes.map((b) => (
+              <g key={b.id}>
+                <rect
+                  x={b.sx}
+                  y={b.sy}
+                  width={b.sw}
+                  height={b.sh}
+                  fill={b.bgColor}
+                  stroke={b.borderColor}
+                  strokeWidth={1}
+                />
+                {b.text && (
+                  <text
+                    x={
+                      b.textHAlign === "right"
+                        ? b.sx + b.sw - 5
+                        : b.textHAlign === "left"
+                          ? b.sx + 5
+                          : b.sx + b.sw / 2
+                    }
+                    y={b.sy + b.sh / 2 + 3}
+                    fill={b.textColor}
+                    fontSize={10}
+                    fontWeight={600}
+                    textAnchor={
+                      b.textHAlign === "right" ? "end" : b.textHAlign === "left" ? "start" : "middle"
+                    }
+                  >
+                    {b.text}
+                  </text>
+                )}
+              </g>
+            ))}
+            {projectedDrawings.lines.map((l) => (
+              <line
+                key={l.id}
+                x1={l.sx1}
+                y1={l.sy1}
+                x2={l.sx2}
+                y2={l.sy2}
+                stroke={l.color}
+                strokeWidth={l.width}
+                strokeDasharray={
+                  l.style === "dashed" ? "6,4" : l.style === "dotted" ? "2,3" : undefined
+                }
+              />
+            ))}
+            {projectedDrawings.labels.map((lb) => {
+              const w = Math.max(30, lb.text.length * 6.2 + 12);
+              const isLeft = lb.style === "left";
+              const rx = isLeft ? lb.sx + 2 : lb.sx - w / 2;
+              const ry = lb.style === "up" ? lb.sy + 4 : lb.style === "down" ? lb.sy - 20 : lb.sy - 9;
+              return (
+                <g key={lb.id}>
+                  <rect x={rx} y={ry} width={w} height={17} rx={3} fill={lb.color} />
+                  <text
+                    x={rx + w / 2}
+                    y={ry + 12}
+                    fill={lb.textColor}
+                    fontSize={9.5}
+                    fontWeight={700}
+                    textAnchor="middle"
+                  >
+                    {lb.text}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        )}
+
+        {/* Floating Pine v6 dashboard tables */}
+        {overlayDrawings.tables.map((tbl) => {
+          const rowsMap = new Map<number, PineTableOutput["cells"]>();
+          for (const c of tbl.cells) {
+            const arr = rowsMap.get(c.row) ?? [];
+            arr.push(c);
+            rowsMap.set(c.row, arr);
+          }
+          const orderedRows = Array.from(rowsMap.entries()).sort((a, b) => a[0] - b[0]);
+          return (
+            <div key={tbl.id} className={`tv-pine-table-wrap pos-${tbl.position}`}>
+              <table className="tv-pine-table tabular-nums" style={{ borderColor: tbl.borderColor }}>
+                <tbody>
+                  {orderedRows.map(([rowIdx, cells]) => (
+                    <tr key={rowIdx}>
+                      {cells
+                        .slice()
+                        .sort((a, b) => a.col - b.col)
+                        .map((cell) => (
+                          <td
+                            key={`${cell.row}-${cell.col}`}
+                            style={{
+                              backgroundColor: cell.bgColor,
+                              color: cell.textColor,
+                              textAlign: cell.halign,
+                              borderColor: tbl.borderColor,
+                              fontSize: cell.size === "small" ? "11px" : "10px",
+                              fontWeight: cell.row === 0 ? 700 : 500,
+                            }}
+                          >
+                            {cell.text}
+                          </td>
+                        ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })}
       </div>
 
       {/* Stacked separate oscillator indicator panes */}

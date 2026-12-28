@@ -1,6 +1,7 @@
 import type {
   PineBarColorPoint,
   PineBgColorPoint,
+  PineBoxOutput,
   PineCandle,
   PineContext,
   PineDiagnostic,
@@ -8,9 +9,13 @@ import type {
   PineFillOutput,
   PineHLineOutput,
   PineInputDef,
+  PineLabelOutput,
+  PineLineOutput,
   PineMarkerOutput,
   PinePlotOutput,
   PinePlotStyle,
+  PineTableCellOutput,
+  PineTableOutput,
 } from "../types/pine.ts";
 import { PINE_COLORS, parsePineColor, pineColorNew, pineColorRgb } from "./colors.ts";
 import { tokenize, PineSyntaxError } from "./lexer.ts";
@@ -22,6 +27,7 @@ import {
   type FuncDefStmt,
   type Program,
   type Stmt,
+  type TypeDefStmt,
 } from "./parser.ts";
 import * as ta from "./ta.ts";
 
@@ -42,7 +48,27 @@ interface PineArray {
   items: PineValue[];
 }
 
-type PineValue = number | string | boolean | NaValue | PlotHandle | PineArray | PineValue[];
+interface PineUdtObject {
+  __udt: true;
+  typeName: string;
+  fields: Map<string, PineValue>;
+}
+
+interface PineDrawHandle {
+  __obj: "box" | "line" | "label" | "table";
+  id: string;
+}
+
+type PineValue =
+  | number
+  | string
+  | boolean
+  | NaValue
+  | PlotHandle
+  | PineArray
+  | PineUdtObject
+  | PineDrawHandle
+  | PineValue[];
 
 class BreakSignal {}
 class ContinueSignal {}
@@ -103,6 +129,52 @@ function isPlotHandle(v: PineValue | undefined): v is PlotHandle {
 
 function isPineArray(v: PineValue | undefined): v is PineArray {
   return typeof v === "object" && v !== null && "__pineArray" in v;
+}
+
+function isPineUdt(v: PineValue | undefined): v is PineUdtObject {
+  return typeof v === "object" && v !== null && "__udt" in v;
+}
+
+function isDrawHandle(v: PineValue | undefined, kind?: PineDrawHandle["__obj"]): v is PineDrawHandle {
+  if (typeof v !== "object" || v === null || !("__obj" in v)) return false;
+  return kind === undefined || (v as PineDrawHandle).__obj === kind;
+}
+
+function timeframeToSeconds(tf: string): number {
+  const s = tf.trim().toUpperCase();
+  if (!s) return 0;
+  if (s === "D" || s === "1D") return 86400;
+  if (s === "W" || s === "1W") return 604800;
+  if (s === "M" || s === "1M") return 2592000;
+  if (s === "3M") return 7776000;
+  if (s === "6M") return 15552000;
+  if (s === "12M") return 31536000;
+  const mMin = s.match(/^(\d+)M$/);
+  if (mMin) return Number(mMin[1]) * 60;
+  const mH = s.match(/^(\d+)H$/);
+  if (mH) return Number(mH[1]) * 3600;
+  const mD = s.match(/^(\d+)D$/);
+  if (mD) return Number(mD[1]) * 86400;
+  const mW = s.match(/^(\d+)W$/);
+  if (mW) return Number(mW[1]) * 604800;
+  const rawMin = Number(s);
+  if (Number.isFinite(rawMin) && rawMin > 0) return rawMin * 60;
+  return 0;
+}
+
+function formatPineNumber(val: number, fmt: string, mintick: number): string {
+  if (!Number.isFinite(val)) return "NaN";
+  if (fmt === "mintick" || fmt === "format.mintick") {
+    const decimals = mintick >= 1 ? 0 : Math.max(0, Math.round(-Math.log10(mintick)));
+    return val.toFixed(Math.min(8, decimals));
+  }
+  const decMatch = fmt.match(/\.([#0]+|\d+)$/);
+  if (decMatch) {
+    const part = decMatch[1];
+    const decimals = /^\d+$/.test(part) ? Number(part) : part.length;
+    return val.toFixed(Math.max(0, Math.min(8, decimals)));
+  }
+  return String(Number(val.toFixed(6)));
 }
 
 const ENUM_MAP: Record<string, Record<string, string>> = {
@@ -182,8 +254,35 @@ const ENUM_MAP: Record<string, Record<string, string>> = {
   xloc: { bar_index: "bar_index", bar_time: "bar_time" },
   yloc: { price: "price", abovebar: "aboveBar", belowbar: "belowBar" },
   extend: { none: "none", right: "right", left: "left", both: "both" },
-  format: { inherit: "inherit", price: "price", volume: "volume", percent: "percent" },
+  format: { inherit: "inherit", price: "price", volume: "volume", percent: "percent", mintick: "mintick" },
   text: { align_left: "left", align_center: "center", align_right: "right" },
+  barmerge: {
+    gaps_off: "gaps_off",
+    gaps_on: "gaps_on",
+    lookahead_on: "lookahead_on",
+    lookahead_off: "lookahead_off",
+  },
+  alert: {
+    freq_once_per_bar_close: "freq_once_per_bar_close",
+    freq_once_per_bar: "freq_once_per_bar",
+    freq_all: "freq_all",
+  },
+  line: {
+    style_solid: "solid",
+    style_dashed: "dashed",
+    style_dotted: "dotted",
+    style_arrow_left: "solid",
+    style_arrow_right: "solid",
+    style_arrow_both: "solid",
+  },
+  label: {
+    style_label_left: "left",
+    style_label_right: "right",
+    style_label_up: "up",
+    style_label_down: "down",
+    style_label_center: "center",
+    style_none: "none",
+  },
 };
 
 const SOURCE_NAMES = new Set(["open", "high", "low", "close", "volume", "hl2", "hlc3", "ohlc4", "hlcc4"]);
@@ -267,14 +366,24 @@ class PineInterpreter {
   private startMs = 0;
   private loopCounter = 0;
   private callDepth = 0;
+  private callStack: number[] = [];
 
   // Persistent storage
   private nodeHistory = new Map<number, PineValue[]>();
   private varHistory = new Map<string, PineValue[]>();
   private persistentVars = new Map<string, PineValue>();
   private userFuncs = new Map<string, FuncDefStmt>();
+  private typeDefs = new Map<string, TypeDefStmt>();
   private callBuffers = new Map<string, SeriesBufferState>();
   private inputMap = new Map<string, PineInputDef>();
+
+  // Drawing & table object registries
+  private nextObjId = 1;
+  private boxes = new Map<string, PineBoxOutput>();
+  private lines = new Map<string, PineLineOutput>();
+  private labels = new Map<string, PineLabelOutput>();
+  private tables = new Map<string, PineTableOutput>();
+  private tableCells = new Map<string, Map<string, PineTableCellOutput>>();
 
   // Outputs
   private title = "Pine Indicator";
@@ -343,6 +452,10 @@ class PineInterpreter {
         markers: [],
         barColors: [],
         bgColors: [],
+        boxes: [],
+        lines: [],
+        labels: [],
+        tables: [],
         inputs: [],
         diagnostics: [{ severity: "info", message: "No candles available to evaluate." }],
         executionMs: Number((performance.now() - this.startMs).toFixed(2)),
@@ -375,6 +488,11 @@ class PineInterpreter {
         .sort((a, b) => a[0] - b[0])
         .map(([time, color]) => ({ time, color }));
 
+      const tablesOut: PineTableOutput[] = Array.from(this.tables.values()).map((t) => ({
+        ...t,
+        cells: Array.from(this.tableCells.get(t.id)?.values() ?? []),
+      }));
+
       return {
         ok: true,
         title: this.title,
@@ -386,6 +504,10 @@ class PineInterpreter {
         markers: this.markers,
         barColors: barColorsOut,
         bgColors: bgColorsOut,
+        boxes: Array.from(this.boxes.values()),
+        lines: Array.from(this.lines.values()),
+        labels: Array.from(this.labels.values()),
+        tables: tablesOut,
         inputs: Array.from(this.inputMap.values()),
         diagnostics: this.diagnostics,
         executionMs: Number((performance.now() - this.startMs).toFixed(2)),
@@ -410,6 +532,10 @@ class PineInterpreter {
         markers: this.markers,
         barColors: [],
         bgColors: [],
+        boxes: [],
+        lines: [],
+        labels: [],
+        tables: [],
         inputs: Array.from(this.inputMap.values()),
         diagnostics: this.diagnostics,
         executionMs: Number((performance.now() - this.startMs).toFixed(2)),
@@ -419,14 +545,22 @@ class PineInterpreter {
   }
 
   private getCallSiteKey(nodeId: number): string {
-    return `${nodeId}:${this.callDepth}`;
+    return `${nodeId}:${this.callStack.join(",")}`;
   }
 
-  private recordVar(name: string, val: PineValue): void {
-    let hist = this.varHistory.get(name);
+  private getMintick(): number {
+    const c = this.closeS[this.closeS.length - 1] ?? 100;
+    if (c >= 100) return 0.01;
+    if (c >= 1) return 0.001;
+    return 0.0001;
+  }
+
+  private recordVar(name: string, val: PineValue, isLocal = false): void {
+    const key = isLocal ? `__fn:${this.callStack.join(",")}:${name}` : name;
+    let hist = this.varHistory.get(key);
     if (!hist) {
       hist = new Array<PineValue>(this.barIndex + 1).fill(NA_SENTINEL);
-      this.varHistory.set(name, hist);
+      this.varHistory.set(key, hist);
     }
     hist[this.barIndex] = val;
   }
@@ -503,6 +637,12 @@ class PineInterpreter {
 
   private execStmt(stmt: Stmt, scope: Scope): PineValue {
     switch (stmt.kind) {
+      case "TypeDef":
+        if (this.barIndex === 0) {
+          this.typeDefs.set(stmt.name, stmt);
+        }
+        return NA_SENTINEL;
+
       case "FuncDef":
         if (this.barIndex === 0) {
           this.userFuncs.set(stmt.name, stmt);
@@ -525,7 +665,7 @@ class PineInterpreter {
         }
         const val = this.evalExpr(stmt.value, scope);
         scope.vars.set(stmt.name, val);
-        if (scope === this.globalScope) this.recordVar(stmt.name, val);
+        this.recordVar(stmt.name, val, scope !== this.globalScope);
         return val;
       }
 
@@ -558,6 +698,28 @@ class PineInterpreter {
         }
         this.setExistingVar(stmt.name, nextVal, scope);
         return nextVal;
+      }
+
+      case "MemberAssign": {
+        const obj = this.evalExpr(stmt.object, scope);
+        const rhs = this.evalExpr(stmt.value, scope);
+        if (isPineUdt(obj)) {
+          let nextVal: PineValue = rhs;
+          if (stmt.op !== ":=") {
+            const prev = obj.fields.get(stmt.property);
+            const a = toNum(prev);
+            const b = toNum(rhs);
+            if (stmt.op === "+=") {
+              if (typeof prev === "string" || typeof rhs === "string") nextVal = toStr(prev) + toStr(rhs);
+              else nextVal = Number.isNaN(a) || Number.isNaN(b) ? NA_SENTINEL : a + b;
+            } else if (stmt.op === "-=") nextVal = Number.isNaN(a) || Number.isNaN(b) ? NA_SENTINEL : a - b;
+            else if (stmt.op === "*=") nextVal = Number.isNaN(a) || Number.isNaN(b) ? NA_SENTINEL : a * b;
+            else if (stmt.op === "/=") nextVal = Number.isNaN(a) || Number.isNaN(b) || b === 0 ? NA_SENTINEL : a / b;
+          }
+          obj.fields.set(stmt.property, nextVal);
+          return nextVal;
+        }
+        return NA_SENTINEL;
       }
 
       case "For": {
@@ -650,21 +812,40 @@ class PineInterpreter {
       }
 
       case "Member": {
+        // First check if object evaluates to a user-defined type (e.g. `z.mid`, `f.dir`)
+        if (expr.object.kind === "Ident") {
+          const bound = this.lookupVar(expr.object.name, scope);
+          if (isPineUdt(bound)) {
+            return bound.fields.get(expr.property) ?? NA_SENTINEL;
+          }
+        }
         const path = this.getDottedName(expr);
         if (path) {
           const [ns, prop] = path.split(".");
           if (path === "syminfo.ticker") return this.context.symbol;
           if (path === "syminfo.tickerid") return `BINANCE:${this.context.symbol}`;
-          if (path === "syminfo.mintick") return 0.01;
+          if (path === "syminfo.mintick") return this.getMintick();
+          if (path === "syminfo.pointvalue") return 1.0;
+          if (path === "syminfo.basecurrency") return this.context.symbol.replace(/USDT$/i, "");
+          if (path === "syminfo.currency") return "USDT";
+          if (path === "syminfo.type") return "crypto";
           if (path === "timeframe.period") return this.context.interval;
           if (path === "timeframe.isintraday") return !["1d", "1w"].includes(this.context.interval);
           if (path === "timeframe.isdaily") return this.context.interval === "1d";
           if (path === "timeframe.isweekly") return this.context.interval === "1w";
           if (path === "barstate.islast") return this.barIndex === this.candles.length - 1;
+          if (path === "barstate.islastconfirmedhistory") return this.barIndex === this.candles.length - 1;
           if (path === "barstate.isfirst") return this.barIndex === 0;
           if (path === "barstate.isconfirmed") return true;
           if (path === "barstate.isrealtime") return false;
           if (path === "barstate.ishistory") return true;
+          if (path === "strategy.position_size") return 0;
+          if (path === "strategy.position_avg_price") return NA_SENTINEL;
+          if (path === "strategy.equity") return 10000;
+          if (path === "strategy.max_drawdown") return 0;
+          if (path === "strategy.commission.percent") return "percent";
+          if (path === "strategy.commission.cash_per_contract") return "cash_per_contract";
+          if (path === "strategy.commission.cash_per_order") return "cash_per_order";
           if (path === "math.pi") return Math.PI;
           if (path === "math.e") return Math.E;
           if (path === "ta.tr") {
@@ -691,6 +872,11 @@ class PineInterpreter {
           const name = expr.object.name;
           const bSeries = this.getBuiltinSeries(name);
           if (bSeries) return bSeries[targetIdx];
+          if (scope !== this.globalScope) {
+            const localKey = `__fn:${this.callStack.join(",")}:${name}`;
+            const lHist = this.varHistory.get(localKey);
+            if (lHist && targetIdx < lHist.length) return lHist[targetIdx];
+          }
           const vHist = this.varHistory.get(name);
           if (vHist && targetIdx < vHist.length) return vHist[targetIdx];
           const currentLocal = this.lookupVar(name, scope);
@@ -808,6 +994,7 @@ class PineInterpreter {
 
   private getDottedName(expr: Expr): string | null {
     if (expr.kind === "Ident") return expr.name;
+    if (expr.kind === "Na") return "na";
     if (expr.kind === "Member") {
       const left = this.getDottedName(expr.object);
       return left ? `${left}.${expr.property}` : null;
@@ -1298,10 +1485,10 @@ class PineInterpreter {
     const rawDef = args.get("defval");
 
     let inputType: PineInputDef["type"] = "float";
-    if (kind === "int") inputType = "int";
+    if (kind === "int" || kind === "time") inputType = "int";
     else if (kind === "float") inputType = "float";
     else if (kind === "bool") inputType = "bool";
-    else if (kind === "string") inputType = "string";
+    else if (kind === "string" || kind === "timeframe") inputType = "string";
     else if (kind === "color") inputType = "color";
     else if (kind === "source" || (defArg?.value.kind === "Ident" && SOURCE_NAMES.has(defArg.value.name))) {
       inputType = "source";
@@ -1443,7 +1630,14 @@ class PineInterpreter {
       const fn = dotted.slice(4);
       const vals = expr.args.map((a) => this.evalExpr(a.value, scope));
       switch (fn) {
-        case "tostring": return toStr(vals[0]);
+        case "tostring": {
+          const val = vals[0];
+          const fmt = vals[1];
+          if (typeof val === "number" && typeof fmt === "string") {
+            return formatPineNumber(val, fmt, this.getMintick());
+          }
+          return toStr(val);
+        }
         case "length": return toStr(vals[0]).length;
         case "contains": return toStr(vals[0]).includes(toStr(vals[1]));
         case "replace": return toStr(vals[0]).replace(toStr(vals[1]), toStr(vals[2]));
@@ -1465,7 +1659,7 @@ class PineInterpreter {
     if (dotted.startsWith("array.")) {
       const fn = dotted.slice(6);
       const vals = expr.args.map((a) => this.evalExpr(a.value, scope));
-      if (fn.startsWith("new_")) {
+      if (fn === "new" || fn.startsWith("new_")) {
         const size = Math.max(0, Math.floor(toNum(vals[0]) || 0));
         const init = vals[1] ?? NA_SENTINEL;
         return { __pineArray: true, items: new Array<PineValue>(size).fill(init) };
@@ -1478,6 +1672,13 @@ class PineInterpreter {
         case "pop": return arr.items.pop() ?? NA_SENTINEL;
         case "shift": return arr.items.shift() ?? NA_SENTINEL;
         case "unshift": arr.items.unshift(vals[1] ?? NA_SENTINEL); return NA_SENTINEL;
+        case "remove": {
+          const idx = Math.floor(toNum(vals[1]));
+          if (idx >= 0 && idx < arr.items.length) {
+            return arr.items.splice(idx, 1)[0] ?? NA_SENTINEL;
+          }
+          return NA_SENTINEL;
+        }
         case "get": {
           const idx = Math.floor(toNum(vals[1]));
           return idx >= 0 && idx < arr.items.length ? arr.items[idx] : NA_SENTINEL;
@@ -1514,6 +1715,52 @@ class PineInterpreter {
           return nums.length ? Math.min(...nums) : NA_SENTINEL;
         }
         default: return NA_SENTINEL;
+      }
+    }
+
+    // 7b. Timeframe & timestamp helpers
+    if (dotted === "timeframe.in_seconds") {
+      const tfArg = expr.args[0] ? toStr(this.evalExpr(expr.args[0].value, scope)) : this.context.interval;
+      return timeframeToSeconds(tfArg);
+    }
+    if (dotted === "timestamp") {
+      const vals = expr.args.map((a) => this.evalExpr(a.value, scope));
+      if (vals.length === 1 && typeof vals[0] === "string") {
+        // Normalize "2022-01-01 00:00 +0000" -> ISO-friendly
+        const normalized = vals[0].trim().replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+        const parsed = Date.parse(normalized);
+        return Number.isFinite(parsed) ? parsed : NA_SENTINEL;
+      }
+      if (vals.length >= 3) {
+        const y = Math.floor(toNum(vals[0]));
+        const m = Math.floor(toNum(vals[1])) - 1;
+        const d = Math.floor(toNum(vals[2]));
+        const h = vals[3] !== undefined ? Math.floor(toNum(vals[3])) : 0;
+        const min = vals[4] !== undefined ? Math.floor(toNum(vals[4])) : 0;
+        const sec = vals[5] !== undefined ? Math.floor(toNum(vals[5])) : 0;
+        return Date.UTC(y, m, d, h, min, sec);
+      }
+      return NA_SENTINEL;
+    }
+
+    // 7c. User-defined type constructor: `<TypeName>.new(...)`
+    if (dotted.endsWith(".new")) {
+      const typeName = dotted.slice(0, -4);
+      const def = this.typeDefs.get(typeName);
+      if (def) {
+        const fields = new Map<string, PineValue>();
+        const paramNames = def.fields.map((f) => f.name);
+        const resolved = this.resolveArgs(expr.args, paramNames, scope);
+        for (const f of def.fields) {
+          if (resolved.has(f.name)) {
+            fields.set(f.name, resolved.get(f.name)!);
+          } else if (f.defaultValue) {
+            fields.set(f.name, this.evalExpr(f.defaultValue, scope));
+          } else {
+            fields.set(f.name, NA_SENTINEL);
+          }
+        }
+        return { __udt: true, typeName, fields };
       }
     }
 
@@ -1675,17 +1922,226 @@ class PineInterpreter {
       return NA_SENTINEL;
     }
 
-    if (dotted === "label.new") {
-      const args = this.resolveArgs(expr.args, ["x", "y", "text", "xloc", "yloc", "color", "style", "textcolor", "size"], scope);
-      const yloc = args.has("yloc") ? toStr(args.get("yloc")) : "aboveBar";
-      this.markers.push({
-        time: barTime,
-        position: yloc === "belowBar" ? "belowBar" : "aboveBar",
-        shape: "circle",
-        color: args.has("color") ? parsePineColor(args.get("color"), "#2962ff") : "#2962ff",
-        text: args.has("text") ? toStr(args.get("text")) : "",
-        size: "small",
-      });
+    // 9b. Mutable Drawing Objects: box.*, line.*, label.*, table.*
+    if (dotted.startsWith("box.")) {
+      const fn = dotted.slice(4);
+      if (fn === "new") {
+        const args = this.resolveArgs(
+          expr.args,
+          ["left", "top", "right", "bottom", "border_color", "border_width", "border_style", "extend", "xloc", "bgcolor", "text", "text_size", "text_color", "text_halign"],
+          scope
+        );
+        const id = `box_${this.nextObjId++}`;
+        const halignRaw = args.has("text_halign") ? toStr(args.get("text_halign")) : "center";
+        const textHAlign: PineBoxOutput["textHAlign"] =
+          halignRaw === "left" || halignRaw === "right" ? halignRaw : "center";
+        const bx: PineBoxOutput = {
+          id,
+          left: toNum(args.get("left")),
+          top: toNum(args.get("top")),
+          right: toNum(args.get("right")),
+          bottom: toNum(args.get("bottom")),
+          borderColor: args.has("border_color") ? parsePineColor(args.get("border_color"), "#2962ff") : "#2962ff",
+          bgColor: args.has("bgcolor") ? parsePineColor(args.get("bgcolor"), "rgba(41,98,255,0.12)") : "rgba(41,98,255,0.12)",
+          text: args.has("text") ? toStr(args.get("text")) : "",
+          textColor: args.has("text_color") ? parsePineColor(args.get("text_color"), "#ffffff") : "#ffffff",
+          textHAlign,
+        };
+        if (Number.isFinite(bx.left) && Number.isFinite(bx.top) && Number.isFinite(bx.right) && Number.isFinite(bx.bottom)) {
+          this.boxes.set(id, bx);
+        }
+        return { __obj: "box", id };
+      }
+      const handle = expr.args[0] ? this.evalExpr(expr.args[0].value, scope) : NA_SENTINEL;
+      if (!isDrawHandle(handle, "box")) return NA_SENTINEL;
+      const bx = this.boxes.get(handle.id);
+      if (!bx) return NA_SENTINEL;
+      if (fn === "delete") {
+        this.boxes.delete(handle.id);
+      } else if (fn === "set_lefttop") {
+        const l = expr.args[1] ? toNum(this.evalExpr(expr.args[1].value, scope)) : bx.left;
+        const t = expr.args[2] ? toNum(this.evalExpr(expr.args[2].value, scope)) : bx.top;
+        if (Number.isFinite(l)) bx.left = l;
+        if (Number.isFinite(t)) bx.top = t;
+      } else if (fn === "set_rightbottom") {
+        const r = expr.args[1] ? toNum(this.evalExpr(expr.args[1].value, scope)) : bx.right;
+        const b = expr.args[2] ? toNum(this.evalExpr(expr.args[2].value, scope)) : bx.bottom;
+        if (Number.isFinite(r)) bx.right = r;
+        if (Number.isFinite(b)) bx.bottom = b;
+      } else if (fn === "set_border_color" && expr.args[1]) {
+        bx.borderColor = parsePineColor(this.evalExpr(expr.args[1].value, scope), bx.borderColor);
+      } else if (fn === "set_bgcolor" && expr.args[1]) {
+        bx.bgColor = parsePineColor(this.evalExpr(expr.args[1].value, scope), bx.bgColor);
+      } else if (fn === "set_text" && expr.args[1]) {
+        bx.text = toStr(this.evalExpr(expr.args[1].value, scope));
+      }
+      return NA_SENTINEL;
+    }
+
+    if (dotted.startsWith("line.")) {
+      const fn = dotted.slice(5);
+      if (fn === "new") {
+        const args = this.resolveArgs(
+          expr.args,
+          ["x1", "y1", "x2", "y2", "xloc", "extend", "color", "style", "width"],
+          scope
+        );
+        const id = `line_${this.nextObjId++}`;
+        const stRaw = args.has("style") ? toStr(args.get("style")) : "solid";
+        const style: PineLineOutput["style"] =
+          stRaw === "dashed" || stRaw === "dotted" ? stRaw : "solid";
+        const ln: PineLineOutput = {
+          id,
+          x1: toNum(args.get("x1")),
+          y1: toNum(args.get("y1")),
+          x2: toNum(args.get("x2")),
+          y2: toNum(args.get("y2")),
+          color: args.has("color") ? parsePineColor(args.get("color"), "#2962ff") : "#2962ff",
+          width: args.has("width") ? Math.max(1, Math.min(5, Math.round(toNum(args.get("width")) || 1))) : 1,
+          style,
+        };
+        if (Number.isFinite(ln.x1) && Number.isFinite(ln.y1) && Number.isFinite(ln.x2) && Number.isFinite(ln.y2)) {
+          this.lines.set(id, ln);
+        }
+        return { __obj: "line", id };
+      }
+      const handle = expr.args[0] ? this.evalExpr(expr.args[0].value, scope) : NA_SENTINEL;
+      if (!isDrawHandle(handle, "line")) return NA_SENTINEL;
+      const ln = this.lines.get(handle.id);
+      if (!ln) return NA_SENTINEL;
+      if (fn === "delete") {
+        this.lines.delete(handle.id);
+      } else if (fn === "set_xy1") {
+        const x = expr.args[1] ? toNum(this.evalExpr(expr.args[1].value, scope)) : ln.x1;
+        const y = expr.args[2] ? toNum(this.evalExpr(expr.args[2].value, scope)) : ln.y1;
+        if (Number.isFinite(x)) ln.x1 = x;
+        if (Number.isFinite(y)) ln.y1 = y;
+      } else if (fn === "set_xy2") {
+        const x = expr.args[1] ? toNum(this.evalExpr(expr.args[1].value, scope)) : ln.x2;
+        const y = expr.args[2] ? toNum(this.evalExpr(expr.args[2].value, scope)) : ln.y2;
+        if (Number.isFinite(x)) ln.x2 = x;
+        if (Number.isFinite(y)) ln.y2 = y;
+      } else if (fn === "set_y1" && expr.args[1]) {
+        const y = toNum(this.evalExpr(expr.args[1].value, scope));
+        if (Number.isFinite(y)) ln.y1 = y;
+      } else if (fn === "set_y2" && expr.args[1]) {
+        const y = toNum(this.evalExpr(expr.args[1].value, scope));
+        if (Number.isFinite(y)) ln.y2 = y;
+      } else if (fn === "set_color" && expr.args[1]) {
+        ln.color = parsePineColor(this.evalExpr(expr.args[1].value, scope), ln.color);
+      } else if (fn === "set_width" && expr.args[1]) {
+        ln.width = Math.max(1, Math.min(5, Math.round(toNum(this.evalExpr(expr.args[1].value, scope)) || 1)));
+      } else if (fn === "set_style" && expr.args[1]) {
+        const stRaw = toStr(this.evalExpr(expr.args[1].value, scope));
+        ln.style = stRaw === "dashed" || stRaw === "dotted" ? stRaw : "solid";
+      }
+      return NA_SENTINEL;
+    }
+
+    if (dotted.startsWith("label.")) {
+      const fn = dotted.slice(6);
+      if (fn === "new") {
+        const args = this.resolveArgs(expr.args, ["x", "y", "text", "xloc", "yloc", "color", "style", "textcolor", "size"], scope);
+        const id = `label_${this.nextObjId++}`;
+        const lb: PineLabelOutput = {
+          id,
+          x: args.has("x") ? toNum(args.get("x")) : this.barIndex,
+          y: args.has("y") ? toNum(args.get("y")) : this.closeS[this.barIndex],
+          text: args.has("text") ? toStr(args.get("text")) : "",
+          color: args.has("color") ? parsePineColor(args.get("color"), "#2962ff") : "#2962ff",
+          textColor: args.has("textcolor") ? parsePineColor(args.get("textcolor"), "#ffffff") : "#ffffff",
+          style: args.has("style") ? toStr(args.get("style")) : "left",
+        };
+        if (Number.isFinite(lb.x) && Number.isFinite(lb.y)) {
+          this.labels.set(id, lb);
+        }
+        return { __obj: "label", id };
+      }
+      const handle = expr.args[0] ? this.evalExpr(expr.args[0].value, scope) : NA_SENTINEL;
+      if (!isDrawHandle(handle, "label")) return NA_SENTINEL;
+      const lb = this.labels.get(handle.id);
+      if (!lb) return NA_SENTINEL;
+      if (fn === "delete") {
+        this.labels.delete(handle.id);
+      } else if (fn === "set_xy") {
+        const x = expr.args[1] ? toNum(this.evalExpr(expr.args[1].value, scope)) : lb.x;
+        const y = expr.args[2] ? toNum(this.evalExpr(expr.args[2].value, scope)) : lb.y;
+        if (Number.isFinite(x)) lb.x = x;
+        if (Number.isFinite(y)) lb.y = y;
+      } else if (fn === "set_text" && expr.args[1]) {
+        lb.text = toStr(this.evalExpr(expr.args[1].value, scope));
+      } else if (fn === "set_color" && expr.args[1]) {
+        lb.color = parsePineColor(this.evalExpr(expr.args[1].value, scope), lb.color);
+      } else if (fn === "set_style" && expr.args[1]) {
+        lb.style = toStr(this.evalExpr(expr.args[1].value, scope));
+      }
+      return NA_SENTINEL;
+    }
+
+    if (dotted.startsWith("table.")) {
+      const fn = dotted.slice(6);
+      if (fn === "new") {
+        const args = this.resolveArgs(
+          expr.args,
+          ["position", "columns", "rows", "bgcolor", "frame_color", "frame_width", "border_color", "border_width"],
+          scope
+        );
+        const id = `table_${this.nextObjId++}`;
+        const posRaw = args.has("position") ? toStr(args.get("position")) : "top_right";
+        const position: PineTableOutput["position"] =
+          posRaw === "top_left" || posRaw === "bottom_right" || posRaw === "bottom_left"
+            ? posRaw
+            : "top_right";
+        this.tables.set(id, {
+          id,
+          position,
+          columns: Math.max(1, Math.floor(toNum(args.get("columns")) || 1)),
+          rows: Math.max(1, Math.floor(toNum(args.get("rows")) || 1)),
+          borderColor: args.has("border_color") ? parsePineColor(args.get("border_color"), "#334155") : "#334155",
+          cells: [],
+        });
+        this.tableCells.set(id, new Map());
+        return { __obj: "table", id };
+      }
+      const handle = expr.args[0] ? this.evalExpr(expr.args[0].value, scope) : NA_SENTINEL;
+      if (!isDrawHandle(handle, "table")) return NA_SENTINEL;
+      const cellMap = this.tableCells.get(handle.id);
+      if (!cellMap) return NA_SENTINEL;
+      if (fn === "clear") {
+        const sc = expr.args[1] ? Math.floor(toNum(this.evalExpr(expr.args[1].value, scope))) : 0;
+        const sr = expr.args[2] ? Math.floor(toNum(this.evalExpr(expr.args[2].value, scope))) : 0;
+        const ec = expr.args[3] ? Math.floor(toNum(this.evalExpr(expr.args[3].value, scope))) : 999;
+        const er = expr.args[4] ? Math.floor(toNum(this.evalExpr(expr.args[4].value, scope))) : 999;
+        for (const [k, cell] of Array.from(cellMap.entries())) {
+          if (cell.col >= sc && cell.col <= ec && cell.row >= sr && cell.row <= er) {
+            cellMap.delete(k);
+          }
+        }
+      } else if (fn === "cell") {
+        const args = this.resolveArgs(
+          expr.args,
+          ["table_id", "column", "row", "text", "width", "height", "text_color", "text_halign", "text_valign", "text_size", "bgcolor"],
+          scope
+        );
+        const col = Math.floor(toNum(args.get("column")) || 0);
+        const row = Math.floor(toNum(args.get("row")) || 0);
+        const haRaw = args.has("text_halign") ? toStr(args.get("text_halign")) : "left";
+        const halign: PineTableCellOutput["halign"] =
+          haRaw === "center" || haRaw === "right" ? haRaw : "left";
+        cellMap.set(`${row}:${col}`, {
+          row,
+          col,
+          text: args.has("text") ? toStr(args.get("text")) : "",
+          bgColor: args.has("bgcolor") ? parsePineColor(args.get("bgcolor"), "#0f172a") : "#0f172a",
+          textColor: args.has("text_color") ? parsePineColor(args.get("text_color"), "#f1f5f9") : "#f1f5f9",
+          halign,
+          size: args.has("text_size") ? toStr(args.get("text_size")) : "tiny",
+        });
+      }
+      return NA_SENTINEL;
+    }
+
+    if (dotted === "strategy.close_all") {
       return NA_SENTINEL;
     }
 
@@ -1718,11 +2174,6 @@ class PineInterpreter {
       this.warnOnce(dotted, `${dotted}() is parsed and ignored (alerts are not executed in chart preview).`, expr.line);
       return NA_SENTINEL;
     }
-    if (dotted.startsWith("table.") || dotted.startsWith("line.") || dotted.startsWith("box.") || dotted.startsWith("label.")) {
-      const ns = dotted.split(".")[0];
-      this.warnOnce(`${ns}.*`, `${ns}.* drawing objects are not rendered in Lightweight Charts preview.`, expr.line);
-      return NA_SENTINEL;
-    }
 
     // 11. User-defined functions
     const userFn = this.userFuncs.get(dotted);
@@ -1742,9 +2193,11 @@ class PineInterpreter {
         }
       }
       this.callDepth++;
+      this.callStack.push(expr.nodeId);
       try {
         return this.execBlock(userFn.body, fnScope);
       } finally {
+        this.callStack.pop();
         this.callDepth--;
       }
     }
@@ -1778,6 +2231,10 @@ export function compileAndRunPine(
       markers: [],
       barColors: [],
       bgColors: [],
+      boxes: [],
+      lines: [],
+      labels: [],
+      tables: [],
       inputs: [],
       diagnostics: [
         {

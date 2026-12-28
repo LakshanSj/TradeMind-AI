@@ -108,12 +108,31 @@ export type Stmt =
   | VarDeclStmt
   | TupleDeclStmt
   | AssignStmt
+  | MemberAssignStmt
+  | TypeDefStmt
   | FuncDefStmt
   | ForStmt
   | WhileStmt
   | BreakStmt
   | ContinueStmt
   | ExprStmt;
+
+export interface TypeFieldDef {
+  name: string;
+  defaultValue?: Expr;
+}
+export interface TypeDefStmt extends AstBase {
+  kind: "TypeDef";
+  name: string;
+  fields: TypeFieldDef[];
+}
+export interface MemberAssignStmt extends AstBase {
+  kind: "MemberAssign";
+  object: Expr;
+  property: string;
+  op: ":=" | "+=" | "-=" | "*=" | "/=";
+  value: Expr;
+}
 
 export interface VarDeclStmt extends AstBase {
   kind: "VarDecl";
@@ -172,6 +191,7 @@ export interface Program {
 
 const TYPE_QUALIFIERS = new Set(["series", "simple", "const", "input"]);
 const TYPE_NAMES = new Set(["int", "float", "bool", "string", "color"]);
+const OBJECT_TYPE_NAMES = new Set(["line", "label", "box", "table", "linefill", "polyline"]);
 const ASSIGN_OPS = new Set([":=", "+=", "-=", "*=", "/="]);
 
 export class PineParser {
@@ -269,23 +289,91 @@ export class PineParser {
     return this.peek(i).type === "OP" && this.peek(i).value === "=>";
   }
 
+  private isTypeStartToken(tok: Token): boolean {
+    if (tok.type === "KEYWORD" && (TYPE_NAMES.has(tok.value) || TYPE_QUALIFIERS.has(tok.value))) {
+      return true;
+    }
+    if (tok.type === "IDENT" && (OBJECT_TYPE_NAMES.has(tok.value) || tok.value === "array")) {
+      return true;
+    }
+    return tok.type === "IDENT";
+  }
+
+  /** Attempts to consume a Pine type spec (e.g. `series float`, `int`, `array<SrZone>`, `line`, `SrZone`).
+   *  Returns true only if a valid type spec was consumed and the next token is an IDENT (variable/param name).
+   *  Restores cursor position otherwise. */
+  private trySkipTypeAnnotation(): boolean {
+    const saved = this.pos;
+    if (this.peek().type === "KEYWORD" && TYPE_QUALIFIERS.has(this.peek().value)) {
+      this.advance();
+    }
+    const t = this.peek();
+    if (!this.isTypeStartToken(t)) {
+      this.pos = saved;
+      return false;
+    }
+    this.advance();
+    // Optional generic argument: `array<float>`, `array<SrZone>`, `array<box>`
+    if (this.peek().type === "OP" && this.peek().value === "<") {
+      this.advance();
+      const inner = this.peek();
+      if (this.isTypeStartToken(inner)) {
+        this.advance();
+        if (this.peek().type === "OP" && this.peek().value === ">") {
+          this.advance();
+        } else {
+          this.pos = saved;
+          return false;
+        }
+      } else {
+        this.pos = saved;
+        return false;
+      }
+    }
+    if (this.peek().type === "IDENT") {
+      return true;
+    }
+    this.pos = saved;
+    return false;
+  }
+
+  private parseTypeDef(): TypeDefStmt {
+    const kw = this.expect("KEYWORD", "type");
+    const nameTok = this.expect("IDENT", undefined, "Expected type name after 'type'");
+    this.skipNewlines();
+    const fields: TypeFieldDef[] = [];
+    if (this.match("INDENT")) {
+      this.skipNewlines();
+      while (this.peek().type !== "DEDENT" && this.peek().type !== "EOF") {
+        this.trySkipTypeAnnotation();
+        const fTok = this.expect("IDENT", undefined, "Expected field name in type definition");
+        let defaultValue: Expr | undefined;
+        if (this.match("OP", "=")) {
+          defaultValue = this.parseExpr();
+        }
+        fields.push({ name: fTok.value, defaultValue });
+        this.skipNewlines();
+      }
+      this.match("DEDENT");
+    }
+    return {
+      kind: "TypeDef",
+      nodeId: this.id(),
+      line: kw.line,
+      col: kw.col,
+      name: nameTok.value,
+      fields,
+    };
+  }
+
   private parseFuncDef(): FuncDefStmt {
     const nameTok = this.advance();
     this.expect("OP", "(");
     const params: FuncParam[] = [];
     if (!(this.peek().type === "OP" && this.peek().value === ")")) {
       while (true) {
-        // Optional type qualifier/type prefix on param (e.g. `float src`)
-        if (this.peek().type === "KEYWORD" && TYPE_QUALIFIERS.has(this.peek().value)) {
-          this.advance();
-        }
-        if (
-          this.peek().type === "KEYWORD" &&
-          TYPE_NAMES.has(this.peek().value) &&
-          this.peek(1).type === "IDENT"
-        ) {
-          this.advance();
-        }
+        // Optional type qualifier/type prefix on param (e.g. `float src`, `line ln`, `table t`, `array<float> a`)
+        this.trySkipTypeAnnotation();
         const pTok = this.expect("IDENT", undefined, "Expected parameter name");
         let defaultValue: Expr | undefined;
         if (this.match("OP", "=")) {
@@ -339,10 +427,14 @@ export class PineParser {
       return { kind: "Continue", nodeId: this.id(), line: tok.line, col: tok.col };
     }
 
-    // Skip export/import/type stubs cleanly to next line
+    // Skip export/import stubs cleanly to next line
     if (tok.type === "KEYWORD" && (tok.value === "export" || tok.value === "import")) {
       this.advance();
       return this.parseStmt();
+    }
+
+    if (tok.type === "KEYWORD" && tok.value === "type") {
+      return this.parseTypeDef();
     }
 
     if (tok.type === "KEYWORD" && tok.value === "for") {
@@ -396,13 +488,10 @@ export class PineParser {
       }
     }
 
-    // Variable declaration with var/varip or explicit type annotation
+    // Variable declaration with var/varip or explicit type annotation (including UDTs, `array<T>`, `box`, `line`, `label`, `table`)
     if (
-      tok.type === "KEYWORD" &&
-      (tok.value === "var" ||
-        tok.value === "varip" ||
-        TYPE_QUALIFIERS.has(tok.value) ||
-        TYPE_NAMES.has(tok.value))
+      tok.type === "KEYWORD" ||
+      tok.type === "IDENT"
     ) {
       const savedPos = this.pos;
       let persistent = false;
@@ -410,20 +499,13 @@ export class PineParser {
         persistent = true;
         this.advance();
       }
-      if (this.peek().type === "KEYWORD" && TYPE_QUALIFIERS.has(this.peek().value)) {
-        this.advance();
-      }
-      // Handle array<float>, float[], etc. or simple type names
-      if (this.peek().type === "KEYWORD" && TYPE_NAMES.has(this.peek().value)) {
-        const nextTok = this.peek(1);
-        if (nextTok.type === "IDENT") {
-          this.advance();
-        } else if (nextTok.type === "OP" && nextTok.value === "(") {
-          // It's a cast/constructor like float(x) or color(x), rewind
-          this.pos = savedPos;
-        }
-      }
-      if (this.peek().type === "IDENT" && this.peek(1).type === "OP" && this.peek(1).value === "=") {
+      const hasType = this.trySkipTypeAnnotation();
+      if (
+        (persistent || hasType) &&
+        this.peek().type === "IDENT" &&
+        this.peek(1).type === "OP" &&
+        this.peek(1).value === "="
+      ) {
         const nameTok = this.advance();
         this.advance(); // '='
         const value = this.parseExpr();
@@ -438,6 +520,32 @@ export class PineParser {
         };
       }
       this.pos = savedPos;
+    }
+
+    // Member field reassignment: `z.broken := true`, `z.touches += 1`
+    if (
+      tok.type === "IDENT" &&
+      this.peek(1).type === "OP" &&
+      this.peek(1).value === "." &&
+      (this.peek(2).type === "IDENT" || this.peek(2).type === "KEYWORD") &&
+      this.peek(3).type === "OP" &&
+      ASSIGN_OPS.has(this.peek(3).value)
+    ) {
+      const objTok = this.advance();
+      this.advance(); // '.'
+      const propTok = this.advance();
+      const opTok = this.advance();
+      const value = this.parseExpr();
+      return {
+        kind: "MemberAssign",
+        nodeId: this.id(),
+        line: objTok.line,
+        col: objTok.col,
+        object: { kind: "Ident", nodeId: this.id(), line: objTok.line, col: objTok.col, name: objTok.value },
+        property: propTok.value,
+        op: opTok.value as MemberAssignStmt["op"],
+        value,
+      };
     }
 
     // Simple declaration `x = expr` or reassignment `x := expr` / `x += expr`
@@ -731,6 +839,21 @@ export class PineParser {
         } else {
           throw new PineSyntaxError("Expected property name after '.'", prop.line, prop.col);
         }
+      } else if (
+        tok.type === "OP" &&
+        tok.value === "<" &&
+        (expr.kind === "Member" || expr.kind === "Ident") &&
+        this.isTypeStartToken(this.peek(1)) &&
+        this.peek(2).type === "OP" &&
+        this.peek(2).value === ">" &&
+        this.peek(3).type === "OP" &&
+        this.peek(3).value === "("
+      ) {
+        // Generic call syntax: e.g. `array.new<SrZone>()`, `array.new<box>()`
+        this.advance(); // '<'
+        this.advance(); // TypeName
+        this.advance(); // '>'
+        continue;
       } else if (tok.type === "OP" && tok.value === "(") {
         this.advance();
         const args: CallArg[] = [];

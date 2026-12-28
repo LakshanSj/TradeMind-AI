@@ -86,6 +86,59 @@ export interface PineBgColorPoint {
   color: string;
 }
 
+export interface PineBoxOutput {
+  id: string;
+  left: number; // 0-based bar index
+  top: number;
+  right: number; // 0-based bar index
+  bottom: number;
+  borderColor: string;
+  bgColor: string;
+  text: string;
+  textColor: string;
+  textHAlign: "left" | "center" | "right";
+}
+
+export interface PineLineOutput {
+  id: string;
+  x1: number; // 0-based bar index
+  y1: number;
+  x2: number; // 0-based bar index
+  y2: number;
+  color: string;
+  width: number;
+  style: "solid" | "dashed" | "dotted";
+}
+
+export interface PineLabelOutput {
+  id: string;
+  x: number; // 0-based bar index
+  y: number;
+  text: string;
+  color: string;
+  textColor: string;
+  style: string;
+}
+
+export interface PineTableCellOutput {
+  row: number;
+  col: number;
+  text: string;
+  bgColor: string;
+  textColor: string;
+  halign: "left" | "center" | "right";
+  size: string;
+}
+
+export interface PineTableOutput {
+  id: string;
+  position: "top_right" | "top_left" | "bottom_right" | "bottom_left";
+  columns: number;
+  rows: number;
+  borderColor: string;
+  cells: PineTableCellOutput[];
+}
+
 export interface PineDiagnostic {
   severity: "error" | "warning" | "info";
   message: string;
@@ -104,6 +157,10 @@ export interface PineExecutionResult {
   markers: PineMarkerOutput[];
   barColors: PineBarColorPoint[];
   bgColors: PineBgColorPoint[];
+  boxes: PineBoxOutput[];
+  lines: PineLineOutput[];
+  labels: PineLabelOutput[];
+  tables: PineTableOutput[];
   inputs: PineInputDef[];
   diagnostics: PineDiagnostic[];
   executionMs: number;
