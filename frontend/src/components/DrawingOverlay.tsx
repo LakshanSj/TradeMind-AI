@@ -185,10 +185,10 @@ export default function DrawingOverlay({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setCtxMenu(null);
     };
-    window.addEventListener("mousedown", close);
+    window.addEventListener("pointerdown", close);
     window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("mousedown", close);
+      window.removeEventListener("pointerdown", close);
       window.removeEventListener("keydown", onKey);
     };
   }, [ctxMenu]);
@@ -273,6 +273,11 @@ export default function DrawingOverlay({
     if (!interactive || locked) return;
     e.stopPropagation();
     e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture isn't supported
+    }
     onSelect(drawing.id);
     const pts =
       (drawing.type === "long_position" || drawing.type === "short_position") && isLong !== undefined
@@ -331,10 +336,11 @@ export default function DrawingOverlay({
         <circle
           cx={cx}
           cy={cy}
-          r={11}
+          r={16}
           fill="transparent"
-          style={{ pointerEvents: handlePE, cursor }}
+          style={{ pointerEvents: handlePE, cursor, touchAction: "none" }}
           onPointerDown={(e) => startHandleDrag(e, d, handleKind, handleIndex, isLong)}
+          onTouchStart={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
           <title>{title}</title>
@@ -864,7 +870,12 @@ export default function DrawingOverlay({
 
   return (
     <>
-      <svg ref={svgRef} className="tv-drawings-svg" aria-label="Chart drawings">
+      <svg
+        ref={svgRef}
+        className="tv-drawings-svg"
+        aria-label="Chart drawings"
+        style={dragState ? { touchAction: "none" } : undefined}
+      >
         {list.map((d) => renderShape(d, draftDrawing?.id === d.id))}
       </svg>
 

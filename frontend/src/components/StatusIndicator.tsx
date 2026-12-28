@@ -16,9 +16,9 @@ const STATUS_META: Record<ConnectionState, { text: string; className: string }> 
 export default function StatusIndicator({ status, label }: Props) {
   const meta = STATUS_META[status];
   return (
-    <span className={`status-pill ${meta.className}`}>
+    <span className={`status-pill ${meta.className}`} title={label ?? meta.text}>
       <span className="status-dot" />
-      {label ?? meta.text}
+      <span className="status-pill-text">{label ?? meta.text}</span>
     </span>
   );
 }

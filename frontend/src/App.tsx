@@ -97,7 +97,9 @@ export default function App() {
   const [drawingsHidden, setDrawingsHidden] = useState<boolean>(false);
   const [showVolume, setShowVolume] = useState<boolean>(true);
   const [priceScaleMode, setPriceScaleMode] = useState<PriceScaleModeType>("normal");
-  const [watchlistOpen, setWatchlistOpen] = useState<boolean>(true);
+  const [watchlistOpen, setWatchlistOpen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 900 : true
+  );
   const [activeDrawer, setActiveDrawer] = useState<"none" | "pine" | "trades">("none");
   const [drawerHeight, setDrawerHeight] = useState<number>(300);
   const [demoStakeUsd, setDemoStakeUsd] = useState<number>(loadDemoStake);
@@ -499,22 +501,33 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeTool, selectedDrawingId, drawingsLocked, removeDrawing, setSelectedDrawingId, undo, redo]);
 
-  // Bottom drawer drag resize
+  // Bottom drawer drag resize (mouse + touch)
   useEffect(() => {
-    const onMove = (e: MouseEvent) => {
+    const applyResize = (clientY: number) => {
       if (!resizingRef.current) return;
-      const dy = resizingRef.current.startY - e.clientY;
-      const next = Math.max(190, Math.min(window.innerHeight - 180, resizingRef.current.startH + dy));
+      const dy = resizingRef.current.startY - clientY;
+      const next = Math.max(190, Math.min(window.innerHeight - 160, resizingRef.current.startH + dy));
       setDrawerHeight(next);
+    };
+    const onMove = (e: MouseEvent) => applyResize(e.clientY);
+    const onTouchMove = (e: TouchEvent) => {
+      if (!resizingRef.current || e.touches.length === 0) return;
+      applyResize(e.touches[0].clientY);
     };
     const onUp = () => {
       resizingRef.current = null;
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchend", onUp);
+    window.addEventListener("touchcancel", onUp);
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("touchend", onUp);
+      window.removeEventListener("touchcancel", onUp);
     };
   }, []);
 
@@ -675,6 +688,11 @@ export default function App() {
                   onMouseDown={(e) => {
                     resizingRef.current = { startY: e.clientY, startH: drawerHeight };
                   }}
+                  onTouchStart={(e) => {
+                    if (e.touches.length > 0) {
+                      resizingRef.current = { startY: e.touches[0].clientY, startH: drawerHeight };
+                    }
+                  }}
                 />
                 {activeDrawer === "pine" ? (
                   <PineTerminal
@@ -744,7 +762,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="tv-bottom-tab"
+                className="tv-bottom-tab tv-hide-mobile"
                 onClick={() => setViewMode("pine")}
               >
                 <span>Open Full Pine Terminal</span>
@@ -757,12 +775,24 @@ export default function App() {
           </div>
 
           {watchlistOpen && (
-            <WatchlistSidebar
-              symbols={SYMBOLS}
-              activeSymbol={symbol}
-              markets={markets}
-              onSelectSymbol={setSymbol}
-            />
+            <>
+              <div
+                className="tv-mobile-backdrop"
+                onClick={() => setWatchlistOpen(false)}
+                aria-hidden="true"
+              />
+              <WatchlistSidebar
+                symbols={SYMBOLS}
+                activeSymbol={symbol}
+                markets={markets}
+                onSelectSymbol={(nextSym) => {
+                  setSymbol(nextSym);
+                  if (typeof window !== "undefined" && window.innerWidth < 900) {
+                    setWatchlistOpen(false);
+                  }
+                }}
+              />
+            </>
           )}
         </div>
       )}

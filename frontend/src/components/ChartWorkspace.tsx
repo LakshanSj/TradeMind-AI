@@ -1334,8 +1334,14 @@ export default function ChartWorkspace({
     }
   }, [onAddDrawing, finishToolIfNeeded]);
 
-  // Freehand `brush` mouse drag handlers
-  const handleBrushDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  // Freehand `brush` pointer drag handlers (works on both mouse & touch)
+  const handleBrushDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture unavailable
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const anchor = coordToAnchor(e.clientX - rect.left, e.clientY - rect.top);
     if (!anchor) return;
@@ -1351,8 +1357,9 @@ export default function ChartWorkspace({
     });
   };
 
-  const handleBrushMove = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleBrushMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isBrushingRef.current) return;
+    e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
     const anchor = coordToAnchor(e.clientX - rect.left, e.clientY - rect.top);
     if (!anchor) return;
@@ -1384,6 +1391,28 @@ export default function ChartWorkspace({
       });
     }
     finishToolIfNeeded();
+  };
+
+  const finishPathDrawing = () => {
+    if (activeToolRef.current === "path" && pendingPointsRef.current.length >= 2) {
+      onAddDrawing({
+        id: makeDrawingId(),
+        type: "path",
+        points: [...pendingPointsRef.current],
+        color: drawingColorRef.current,
+        lineWidth: 2,
+        lineStyle: "solid",
+      });
+      finishToolIfNeeded();
+    }
+  };
+
+  const cancelActiveDrawing = () => {
+    pendingPointsRef.current = [];
+    isBrushingRef.current = false;
+    brushPointsRef.current = [];
+    setDraftDrawing(null);
+    onToolComplete();
   };
 
   const submitTextModal = () => {
@@ -1577,7 +1606,33 @@ export default function ChartWorkspace({
             </button>
           </div>
         )}
-        {activeToolHint && <div className="tv-tool-hint">{activeToolHint}</div>}
+        {activeToolHint && (
+          <div className="tv-tool-hint">
+            <span className="tv-tool-hint-text">
+              {activeToolHint}
+              {activeTool !== "cursor" && TOOL_META[activeTool].clicks > 1 && pendingPointsRef.current.length > 0
+                ? ` (${pendingPointsRef.current.length}/${TOOL_META[activeTool].clicks})`
+                : ""}
+            </span>
+            {activeTool === "path" && pendingPointsRef.current.length >= 2 && (
+              <button
+                type="button"
+                className="tv-tool-hint-btn done"
+                onClick={finishPathDrawing}
+              >
+                Done
+              </button>
+            )}
+            <button
+              type="button"
+              className="tv-tool-hint-btn"
+              onClick={cancelActiveDrawing}
+              aria-label="Cancel drawing tool"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
 
         <div
           ref={containerRef}
@@ -1588,10 +1643,11 @@ export default function ChartWorkspace({
         {activeTool === "brush" && (
           <div
             className="tv-brush-capture"
-            onMouseDown={handleBrushDown}
-            onMouseMove={handleBrushMove}
-            onMouseUp={handleBrushUp}
-            onMouseLeave={handleBrushUp}
+            style={{ touchAction: "none" }}
+            onPointerDown={handleBrushDown}
+            onPointerMove={handleBrushMove}
+            onPointerUp={handleBrushUp}
+            onPointerCancel={handleBrushUp}
           />
         )}
 

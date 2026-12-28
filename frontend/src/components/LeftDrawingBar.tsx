@@ -161,6 +161,7 @@ export default function LeftDrawingBar({
 }: Props) {
   const [openGroup, setOpenGroup] = useState<string | null>(null);
   const [colorOpen, setColorOpen] = useState(false);
+  const [flyoutPos, setFlyoutPos] = useState<{ left: number; top: number }>({ left: 46, top: 52 });
   const [groupChoice, setGroupChoice] = useState<Record<string, Exclude<DrawingTool, "cursor">>>({
     lines: "trendline",
     fib: "fib_retracement",
@@ -170,15 +171,24 @@ export default function LeftDrawingBar({
   });
   const railRef = useRef<HTMLElement | null>(null);
 
+  const computeFlyoutPos = (btn: HTMLElement, estimatedHeight = 240) => {
+    const railRect = railRef.current?.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const left = Math.round((railRect?.right ?? 42) + 4);
+    const maxTop = Math.max(48, window.innerHeight - estimatedHeight - 16);
+    const top = Math.max(48, Math.min(Math.round(btnRect.top), maxTop));
+    return { left, top };
+  };
+
   useEffect(() => {
-    const handleOutside = (e: MouseEvent) => {
+    const handleOutside = (e: PointerEvent) => {
       if (railRef.current && !railRef.current.contains(e.target as Node)) {
         setOpenGroup(null);
         setColorOpen(false);
       }
     };
-    document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    document.addEventListener("pointerdown", handleOutside);
+    return () => document.removeEventListener("pointerdown", handleOutside);
   }, []);
 
   // Keep group icon synced when activeTool changes externally
@@ -225,11 +235,13 @@ export default function LeftDrawingBar({
             <button
               type="button"
               className={`tv-rail-btn tv-rail-group-btn ${isGroupActive ? "active" : ""}`}
-              onClick={() => {
+              onClick={(e) => {
                 if (isOpen) {
                   setOpenGroup(null);
                 } else {
                   setColorOpen(false);
+                  const estH = 38 + group.items.length * 32;
+                  setFlyoutPos(computeFlyoutPos(e.currentTarget, estH));
                   setOpenGroup(group.key);
                 }
               }}
@@ -240,7 +252,12 @@ export default function LeftDrawingBar({
             </button>
 
             {isOpen && (
-              <div className="tv-tool-flyout" role="menu" aria-label={group.label}>
+              <div
+                className="tv-tool-flyout"
+                role="menu"
+                aria-label={group.label}
+                style={{ position: "fixed", left: flyoutPos.left, top: flyoutPos.top }}
+              >
                 <div className="tv-flyout-title">{group.label}</div>
                 {group.items.map((item) => (
                   <button
@@ -267,8 +284,11 @@ export default function LeftDrawingBar({
         <button
           type="button"
           className="tv-rail-btn"
-          onClick={() => {
+          onClick={(e) => {
             setOpenGroup(null);
+            if (!colorOpen) {
+              setFlyoutPos(computeFlyoutPos(e.currentTarget, 90));
+            }
             setColorOpen((v) => !v);
           }}
           title="Default Drawing Color"
@@ -276,7 +296,10 @@ export default function LeftDrawingBar({
           <span className="tv-rail-swatch" style={{ backgroundColor: drawingColor }} />
         </button>
         {colorOpen && (
-          <div className="tv-color-flyout">
+          <div
+            className="tv-color-flyout"
+            style={{ position: "fixed", left: flyoutPos.left, top: flyoutPos.top }}
+          >
             {DRAWING_COLORS.map((c) => (
               <button
                 key={c}

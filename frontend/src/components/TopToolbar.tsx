@@ -59,23 +59,24 @@ export default function TopToolbar({
   onToggleWatchlist,
 }: Props) {
   const [moreOpen, setMoreOpen] = useState(false);
+  const [morePos, setMorePos] = useState<{ left: number; top: number }>({ left: 8, top: 44 });
   const moreRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
+    const onDocPointer = (e: PointerEvent) => {
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
         setMoreOpen(false);
       }
     };
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
+    document.addEventListener("pointerdown", onDocPointer);
+    return () => document.removeEventListener("pointerdown", onDocPointer);
   }, []);
 
   const isExtraActive = EXTRA_INTERVALS.includes(interval);
 
   return (
     <header className="tv-topbar">
-      <div className="tv-topbar-left">
+      <div className="tv-topbar-primary">
         <div className="tv-logo" title="TradeMind AI">
           <Activity size={18} className="tv-logo-icon" />
           <span className="tv-logo-text">TradeMind</span>
@@ -96,6 +97,21 @@ export default function TopToolbar({
 
         <span className="tv-divider" />
 
+        <button
+          type="button"
+          className="tv-indicators-btn"
+          onClick={onOpenIndicators}
+          title="Indicators & My Scripts"
+        >
+          <Sparkles size={14} />
+          <span>Indicators</span>
+          {activeIndicatorCount > 0 && (
+            <span className="tv-count-badge">{activeIndicatorCount}</span>
+          )}
+        </button>
+      </div>
+
+      <div className="tv-topbar-tools-strip">
         <div className="tv-interval-group" role="group" aria-label="Timeframe">
           {PRIMARY_INTERVALS.map((iv) => (
             <button
@@ -111,14 +127,25 @@ export default function TopToolbar({
             <button
               type="button"
               className={`tv-tf-btn tv-tf-more ${isExtraActive ? "active" : ""}`}
-              onClick={() => setMoreOpen((v) => !v)}
+              onClick={(e) => {
+                if (!moreOpen) {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const left = Math.max(8, Math.min(Math.round(rect.left), window.innerWidth - 96));
+                  const top = Math.round(rect.bottom + 4);
+                  setMorePos({ left, top });
+                }
+                setMoreOpen((v) => !v);
+              }}
               title="More timeframes"
             >
               {isExtraActive ? INTERVAL_LABELS[interval] : "More"}
               <ChevronDown size={12} />
             </button>
             {moreOpen && (
-              <div className="tv-dropdown-menu">
+              <div
+                className="tv-dropdown-menu"
+                style={{ position: "fixed", left: morePos.left, top: morePos.top }}
+              >
                 {EXTRA_INTERVALS.map((iv) => (
                   <button
                     key={iv}
@@ -173,21 +200,6 @@ export default function TopToolbar({
             <TrendingUp size={16} />
           </button>
         </div>
-
-        <span className="tv-divider" />
-
-        <button
-          type="button"
-          className="tv-indicators-btn"
-          onClick={onOpenIndicators}
-          title="Indicators & My Scripts"
-        >
-          <Sparkles size={14} />
-          <span>Indicators</span>
-          {activeIndicatorCount > 0 && (
-            <span className="tv-count-badge">{activeIndicatorCount}</span>
-          )}
-        </button>
       </div>
 
       <div className="tv-topbar-center">
