@@ -28,7 +28,7 @@ logger = logging.getLogger("binance-collector")
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 WS_BASE_URL = os.getenv("BINANCE_WS_URL", "wss://stream.binance.com:9443/stream")
-SYMBOLS = [s.strip().lower() for s in os.getenv("TRADING_SYMBOLS", "btcusdt,ethusdt,solusdt").split(",") if s.strip()]
+SYMBOLS = [s.strip().lower() for s in os.getenv("TRADING_SYMBOLS", "btcusdt,ethusdt,enausdt,bnbusdt,xrpusdt").split(",") if s.strip()]
 INTERVAL = "1m"
 MAX_BACKOFF_SECONDS = 60
 

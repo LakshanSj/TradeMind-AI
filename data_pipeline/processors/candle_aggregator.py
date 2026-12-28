@@ -133,7 +133,7 @@ async def aggregate_symbol(
 
 async def main() -> None:
     database_url = os.environ["DATABASE_URL"]
-    symbols = [s.strip().upper() for s in os.getenv("TRADING_SYMBOLS", "BTCUSDT,ETHUSDT,SOLUSDT").split(",") if s.strip()]
+    symbols = [s.strip().upper() for s in os.getenv("TRADING_SYMBOLS", "BTCUSDT,ETHUSDT,ENAUSDT,BNBUSDT,XRPUSDT").split(",") if s.strip()]
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=5)
     try:
         for symbol in symbols:

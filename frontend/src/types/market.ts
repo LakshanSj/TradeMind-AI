@@ -1,4 +1,57 @@
-export type CandleInterval = "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
+export type CandleInterval =
+  | "1m"
+  | "3m"
+  | "5m"
+  | "15m"
+  | "30m"
+  | "1h"
+  | "2h"
+  | "4h"
+  | "1d"
+  | "1w";
+
+export type ChartStyle = "candles" | "hollow" | "line" | "area";
+
+export type DrawingTool = "cursor" | "hline" | "trendline" | "measure";
+
+export type AppViewMode = "chart" | "pine";
+
+export const WATCHLIST_SYMBOLS = ["BTCUSDT", "ETHUSDT", "ENAUSDT", "BNBUSDT", "XRPUSDT"] as const;
+
+export const SYMBOL_NAMES: Record<string, string> = {
+  BTCUSDT: "Bitcoin",
+  ETHUSDT: "Ethereum",
+  ENAUSDT: "Ethena",
+  BNBUSDT: "BNB",
+  XRPUSDT: "XRP",
+  SOLUSDT: "Solana",
+};
+
+export const INTERVAL_SECONDS: Record<CandleInterval, number> = {
+  "1m": 60,
+  "3m": 180,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "2h": 7200,
+  "4h": 14400,
+  "1d": 86400,
+  "1w": 604800,
+};
+
+export const INTERVAL_LABELS: Record<CandleInterval, string> = {
+  "1m": "1m",
+  "3m": "3m",
+  "5m": "5m",
+  "15m": "15m",
+  "30m": "30m",
+  "1h": "1h",
+  "2h": "2h",
+  "4h": "4h",
+  "1d": "1D",
+  "1w": "1W",
+};
 
 export interface Asset {
   id: number;
@@ -17,6 +70,17 @@ export interface CandleBar {
   close: number;
   volume: number;
   trade_count: number | null;
+}
+
+export interface Ticker24h {
+  symbol: string;
+  last_price: number;
+  price_change: number;
+  price_change_percent: number;
+  high_price: number;
+  low_price: number;
+  volume: number;
+  quote_volume: number;
 }
 
 export interface LiveKlineEvent {
@@ -47,6 +111,12 @@ export interface SymbolMarketState {
   symbol: string;
   price: number | null;
   openPrice: number | null;
+  change24hPct: number | null;
+  change24hAbs: number | null;
+  high24h: number | null;
+  low24h: number | null;
+  volume24h: number | null;
+  quoteVolume24h: number | null;
   lastUpdatedMs: number | null;
   status: ConnectionState;
   error: string | null;

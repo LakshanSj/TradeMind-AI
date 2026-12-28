@@ -52,7 +52,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-trademind}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-trademind}
       REDIS_URL: redis://redis:6379/0
       BINANCE_WS_URL: ${BINANCE_WS_URL:-wss://stream.binance.com:9443/stream}
-      TRADING_SYMBOLS: ${TRADING_SYMBOLS:-btcusdt,ethusdt,solusdt}
+      TRADING_SYMBOLS: ${TRADING_SYMBOLS:-btcusdt,ethusdt,enausdt,bnbusdt,xrpusdt}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
     depends_on:
       postgres:

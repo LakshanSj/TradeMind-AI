@@ -22,7 +22,20 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 logger = logging.getLogger("binance-backfill")
 
 BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
-DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "ENAUSDT", "BNBUSDT", "XRPUSDT"]
+INTERVAL_STEP_MS: dict[str, int] = {
+    "1m": 60_000,
+    "3m": 180_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "2h": 7_200_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+    "1w": 604_800_000,
+}
+DEFAULT_INTERVALS = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
 WEIGHT_SOFT_LIMIT = 1000
 MAX_RETRIES = 6
 
@@ -31,7 +44,7 @@ INSERT INTO candles (
     asset_id, interval, open_time, close_time,
     open, high, low, close, volume, quote_volume, trade_count
 )
-VALUES ($1, '1m', $2, $3, $4, $5, $6, $7, $8, $9, $10)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (asset_id, interval, open_time) DO NOTHING
 """
 
@@ -76,11 +89,12 @@ async def _fetch_page_with_backoff(
     client: httpx.AsyncClient,
     symbol: str,
     start_time_ms: int,
+    interval: str = "1m",
 ) -> list[list[Any]]:
     for attempt in range(MAX_RETRIES):
         resp = await client.get(
             BINANCE_KLINES_URL,
-            params={"symbol": symbol, "interval": "1m", "startTime": start_time_ms, "limit": 1000},
+            params={"symbol": symbol, "interval": interval, "startTime": start_time_ms, "limit": 1000},
         )
         if resp.status_code in (418, 429) or resp.status_code >= 500:
             retry_after = float(resp.headers.get("Retry-After", "0") or 0)
@@ -97,7 +111,18 @@ async def _fetch_page_with_backoff(
     raise RuntimeError(f"Exceeded max retries fetching {symbol} klines from {start_time_ms}")
 
 
-async def backfill_symbol(pool: asyncpg.Pool, client: httpx.AsyncClient, symbol: str, start_date: datetime) -> int:
+async def backfill_symbol(
+    pool: asyncpg.Pool,
+    client: httpx.AsyncClient,
+    symbol: str,
+    start_date: datetime,
+    interval: str = "1m",
+) -> int:
+    if interval not in INTERVAL_STEP_MS:
+        raise ValueError(f"Unsupported interval: {interval}")
+    step_ms = INTERVAL_STEP_MS[interval]
+    step_delta = timedelta(milliseconds=step_ms)
+
     async with pool.acquire() as conn:
         asset_id = await conn.fetchval(
             "SELECT id FROM assets WHERE exchange = 'binance' AND symbol = $1", symbol
@@ -105,28 +130,29 @@ async def backfill_symbol(pool: asyncpg.Pool, client: httpx.AsyncClient, symbol:
         if asset_id is None:
             raise ValueError(f"Unknown asset in DB: {symbol}")
         latest_open = await conn.fetchval(
-            "SELECT MAX(open_time) FROM candles WHERE asset_id = $1 AND interval = '1m'",
+            "SELECT MAX(open_time) FROM candles WHERE asset_id = $1 AND interval = $2",
             asset_id,
+            interval,
         )
 
-    cursor_dt = max(start_date, latest_open + timedelta(minutes=1)) if latest_open else start_date
+    cursor_dt = max(start_date, latest_open + step_delta) if latest_open else start_date
     start_ms = int(cursor_dt.timestamp() * 1000)
     total_inserted = 0
 
     while True:
-        rows = await _fetch_page_with_backoff(client, symbol, start_ms)
+        rows = await _fetch_page_with_backoff(client, symbol, start_ms, interval=interval)
         if not rows:
             break
         candles = parse_rest_klines(rows)
         if candles:
-            records = [(asset_id, *c) for c in candles]
+            records = [(asset_id, interval, *c) for c in candles]
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.executemany(INSERT_SQL, records)
             total_inserted += len(records)
-            logger.info("%s: processed %d closed candles (total=%d)", symbol, len(records), total_inserted)
+            logger.info("%s [%s]: processed %d closed candles (total=%d)", symbol, interval, len(records), total_inserted)
 
-        next_ms = int(rows[-1][0]) + 60_000
+        next_ms = int(rows[-1][0]) + step_ms
         if next_ms <= start_ms:
             raise RuntimeError("Backfill cursor did not advance")
         if len(rows) < 1000 or not candles:
@@ -144,6 +170,11 @@ async def main() -> None:
         for s in os.getenv("TRADING_SYMBOLS", ",".join(DEFAULT_SYMBOLS)).split(",")
         if s.strip()
     ]
+    intervals = [
+        iv.strip()
+        for iv in os.getenv("BACKFILL_INTERVALS", ",".join(DEFAULT_INTERVALS)).split(",")
+        if iv.strip()
+    ]
     start_date = datetime.fromisoformat(os.getenv("BACKFILL_START_DATE", "2025-01-01T00:00:00+00:00"))
     if start_date.tzinfo is None:
         start_date = start_date.replace(tzinfo=timezone.utc)
@@ -152,7 +183,8 @@ async def main() -> None:
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             for symbol in symbols:
-                await backfill_symbol(pool, client, symbol, start_date)
+                for interval in intervals:
+                    await backfill_symbol(pool, client, symbol, start_date, interval=interval)
     finally:
         await pool.close()
 
