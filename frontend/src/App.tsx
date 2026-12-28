@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Code2 } from "lucide-react";
-import ChartWorkspace from "./components/ChartWorkspace";
+import { Code2, Wallet } from "lucide-react";
+import ChartWorkspace, { type ChartViewportAnchor } from "./components/ChartWorkspace";
+import DemoTradesPanel from "./components/DemoTradesPanel";
 import IndicatorSettingsModal from "./components/IndicatorSettingsModal";
 import IndicatorsModal from "./components/IndicatorsModal";
 import LeftDrawingBar from "./components/LeftDrawingBar";
@@ -8,11 +9,14 @@ import PineTerminal, { type PineDraft } from "./components/PineTerminal";
 import SymbolSearchModal from "./components/SymbolSearchModal";
 import TopToolbar from "./components/TopToolbar";
 import WatchlistSidebar from "./components/WatchlistSidebar";
+import { readStoredDrawings, removeStoredDrawing, useDrawings } from "./hooks/useDrawings";
 import { useIndicators } from "./hooks/useIndicators";
 import { useMarketStreams } from "./hooks/useMarketStreams";
 import { STARTER_PINE_TEMPLATE } from "./pine";
 import { getCandles, getHealth } from "./services/marketApi";
+import { DRAWING_COLORS } from "./types/drawings";
 import {
+  INTERVAL_SECONDS,
   WATCHLIST_SYMBOLS,
   type AppViewMode,
   type CandleBar,
@@ -20,13 +24,44 @@ import {
   type ChartStyle,
   type ConnectionState,
   type DrawingTool,
+  type PriceScaleModeType,
 } from "./types/market";
 import type { ActiveChartIndicator, PineCandle } from "./types/pine";
+import {
+  evaluateDemoTrade,
+  formatDemoUsd,
+  summarizeDemoTrades,
+  type DemoTradeOutcomeCache,
+  type DemoTradeRow,
+} from "./utils/demoTrades";
 import "./App.css";
 
 const SYMBOLS: readonly string[] = WATCHLIST_SYMBOLS;
 const INITIAL_BARS = 500;
 const PAGE_BARS = 350;
+const DEMO_OUTCOMES_KEY = "trademind_demo_outcomes_v2";
+const DEMO_STAKE_KEY = "trademind_demo_stake_v1";
+
+function loadDemoOutcomes(): DemoTradeOutcomeCache {
+  try {
+    const raw = window.localStorage.getItem(DEMO_OUTCOMES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as DemoTradeOutcomeCache;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadDemoStake(): number {
+  try {
+    const raw = window.localStorage.getItem(DEMO_STAKE_KEY);
+    const val = raw ? Number.parseFloat(raw) : NaN;
+    return Number.isFinite(val) && val > 0 ? val : 1;
+  } catch {
+    return 1;
+  }
+}
 
 function mergeCandles(older: CandleBar[], newer: CandleBar[]): CandleBar[] {
   const map = new Map<number, CandleBar>();
@@ -43,11 +78,20 @@ export default function App() {
   const [chartStyle, setChartStyle] = useState<ChartStyle>("candles");
   const [viewMode, setViewMode] = useState<AppViewMode>("chart");
   const [activeTool, setActiveTool] = useState<DrawingTool>("cursor");
+  const [drawingColor, setDrawingColor] = useState<string>(DRAWING_COLORS[0]);
+  const [magnetMode, setMagnetMode] = useState<boolean>(false);
+  const [stayInDrawMode, setStayInDrawMode] = useState<boolean>(false);
+  const [drawingsLocked, setDrawingsLocked] = useState<boolean>(false);
+  const [drawingsHidden, setDrawingsHidden] = useState<boolean>(false);
   const [showVolume, setShowVolume] = useState<boolean>(true);
-  const [logScale, setLogScale] = useState<boolean>(false);
+  const [priceScaleMode, setPriceScaleMode] = useState<PriceScaleModeType>("normal");
   const [watchlistOpen, setWatchlistOpen] = useState<boolean>(true);
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [activeDrawer, setActiveDrawer] = useState<"none" | "pine" | "trades">("none");
   const [drawerHeight, setDrawerHeight] = useState<number>(300);
+  const [demoStakeUsd, setDemoStakeUsd] = useState<number>(loadDemoStake);
+  const [drawingsVersion, setDrawingsVersion] = useState<number>(0);
+  const outcomeCacheRef = useRef<DemoTradeOutcomeCache>(loadDemoOutcomes());
+  const pendingSelectDrawingIdRef = useRef<string | null>(null);
 
   const [symbolModalOpen, setSymbolModalOpen] = useState<boolean>(false);
   const [indicatorsModalOpen, setIndicatorsModalOpen] = useState<boolean>(false);
@@ -62,8 +106,7 @@ export default function App() {
   const [loadTrigger, setLoadTrigger] = useState<number>(0);
 
   const [fitSignal, setFitSignal] = useState<number>(0);
-  const [clearDrawingsSignal, setClearDrawingsSignal] = useState<number>(0);
-  const [drawingCount, setDrawingCount] = useState<number>(0);
+  const [screenshotSignal, setScreenshotSignal] = useState<number>(0);
 
   const [pineDraft, setPineDraft] = useState<PineDraft>({
     name: "My Custom Indicator",
@@ -74,7 +117,25 @@ export default function App() {
   });
 
   const resizingRef = useRef<{ startY: number; startH: number } | null>(null);
+  const lastCandleKeyRef = useRef<string>("");
+  const lastLoadedSymbolRef = useRef<string>(symbol);
+  const viewportAnchorRef = useRef<ChartViewportAnchor | null>(null);
   const { markets, latestTicks } = useMarketStreams(SYMBOLS);
+
+  const {
+    drawings,
+    selectedId: selectedDrawingId,
+    setSelectedId: setSelectedDrawingId,
+    canUndo,
+    canRedo,
+    addDrawing,
+    updateDrawing,
+    removeDrawing,
+    duplicateDrawing,
+    clearDrawings,
+    undo,
+    redo,
+  } = useDrawings(symbol);
 
   const pineCandles = useMemo<PineCandle[]>(
     () =>
@@ -90,6 +151,131 @@ export default function App() {
   );
 
   const pineContext = useMemo(() => ({ symbol, interval }), [symbol, interval]);
+
+  // Apply deferred drawing selection after switching symbols from Demo Trades
+  useEffect(() => {
+    const pendingId = pendingSelectDrawingIdRef.current;
+    if (!pendingId) return;
+    if (drawings.some((d) => d.id === pendingId)) {
+      setSelectedDrawingId(pendingId);
+      pendingSelectDrawingIdRef.current = null;
+    }
+  }, [symbol, drawings, setSelectedDrawingId]);
+
+  const handleStakeChange = useCallback((nextStake: number) => {
+    setDemoStakeUsd(nextStake);
+    try {
+      window.localStorage.setItem(DEMO_STAKE_KEY, String(nextStake));
+    } catch {
+      // Ignore quota errors
+    }
+  }, []);
+
+  const inactiveStoredDrawings = useMemo(() => {
+    const map: Record<string, ReturnType<typeof readStoredDrawings>> = {};
+    for (const s of SYMBOLS) {
+      if (s === symbol) continue;
+      map[s] = readStoredDrawings(s);
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, drawingsVersion]);
+
+  const allDemoTrades = useMemo<DemoTradeRow[]>(() => {
+    const intervalSec = INTERVAL_SECONDS[interval];
+    const rows: DemoTradeRow[] = [];
+    for (const s of SYMBOLS) {
+      const list = s === symbol ? drawings : (inactiveStoredDrawings[s] ?? []);
+      const lastPrice = latestTicks[s]?.close ?? markets[s]?.price ?? null;
+      const symCandles = s === symbol ? pineCandles : undefined;
+      for (const d of list) {
+        if (d.type !== "long_position" && d.type !== "short_position") continue;
+        const row = evaluateDemoTrade({
+          drawing: d,
+          symbol: s,
+          stakeUsd: demoStakeUsd,
+          candles: symCandles,
+          lastPrice,
+          cachedOutcome: outcomeCacheRef.current[`${s}:${d.id}`] ?? null,
+          intervalSeconds: intervalSec,
+        });
+        if (row) rows.push(row);
+      }
+    }
+    rows.sort((a, b) => b.entryTime - a.entryTime);
+    return rows;
+  }, [symbol, interval, drawings, inactiveStoredDrawings, pineCandles, latestTicks, markets, demoStakeUsd]);
+
+  const allDemoSummary = useMemo(
+    () => summarizeDemoTrades(allDemoTrades, demoStakeUsd),
+    [allDemoTrades, demoStakeUsd]
+  );
+
+  // Persist evaluated outcomes for active symbol so switching coins preserves them
+  useEffect(() => {
+    if (pineCandles.length === 0) return;
+    const cache = outcomeCacheRef.current;
+    let changed = false;
+    for (const t of allDemoTrades) {
+      if (t.symbol !== symbol) continue;
+      const key = `${t.symbol}:${t.id}`;
+      if (t.status === "win" || t.status === "loss") {
+        const prev = cache[key];
+        if (!prev || prev.sig !== t.geometrySig || prev.status !== t.status || prev.exitPrice !== t.exitPrice) {
+          cache[key] = {
+            sig: t.geometrySig,
+            status: t.status,
+            exitPrice: t.exitPrice,
+            evaluatedAt: Date.now(),
+          };
+          changed = true;
+        }
+      } else if (cache[key]) {
+        delete cache[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      try {
+        window.localStorage.setItem(DEMO_OUTCOMES_KEY, JSON.stringify(cache));
+      } catch {
+        // Ignore quota errors
+      }
+    }
+  }, [allDemoTrades, symbol, pineCandles.length]);
+
+  const handleSelectDemoTrade = useCallback(
+    (trade: DemoTradeRow) => {
+      if (trade.symbol !== symbol) {
+        pendingSelectDrawingIdRef.current = trade.id;
+        setSymbol(trade.symbol);
+      } else {
+        setSelectedDrawingId(trade.id);
+      }
+    },
+    [symbol, setSelectedDrawingId]
+  );
+
+  const handleDeleteDemoTrade = useCallback(
+    (trade: DemoTradeRow) => {
+      const cacheKey = `${trade.symbol}:${trade.id}`;
+      if (outcomeCacheRef.current[cacheKey]) {
+        delete outcomeCacheRef.current[cacheKey];
+        try {
+          window.localStorage.setItem(DEMO_OUTCOMES_KEY, JSON.stringify(outcomeCacheRef.current));
+        } catch {
+          // Ignore quota errors
+        }
+      }
+      if (trade.symbol === symbol) {
+        removeDrawing(trade.id);
+      } else {
+        removeStoredDrawing(trade.symbol, trade.id);
+        setDrawingsVersion((v) => v + 1);
+      }
+    },
+    [symbol, removeDrawing]
+  );
 
   const {
     savedIndicators,
@@ -129,11 +315,33 @@ export default function App() {
   // Load candles on symbol/interval change
   useEffect(() => {
     let active = true;
+    const key = `${symbol}:${interval}`;
+    const sameSymbolSwitch = lastLoadedSymbolRef.current === symbol;
+    lastLoadedSymbolRef.current = symbol;
+    if (!sameSymbolSwitch) {
+      viewportAnchorRef.current = null;
+    }
+
+    if (lastCandleKeyRef.current !== key) {
+      lastCandleKeyRef.current = key;
+      setCandles([]);
+    }
     setChartLoading(true);
     setChartError(null);
     setHasMoreOlder(true);
 
-    getCandles(symbol, interval, INITIAL_BARS)
+    let beforeMs: number | undefined;
+    const anchor = viewportAnchorRef.current;
+    if (sameSymbolSwitch && anchor && anchor.symbol === symbol && !anchor.isAtRightEdge) {
+      const ivSec = INTERVAL_SECONDS[interval];
+      const halfWindowSec = Math.floor(INITIAL_BARS * 0.45) * ivSec;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (anchor.centerTime + halfWindowSec < nowSec - ivSec * 5) {
+        beforeMs = Math.round((anchor.centerTime + halfWindowSec) * 1000);
+      }
+    }
+
+    getCandles(symbol, interval, INITIAL_BARS, beforeMs)
       .then((data) => {
         if (!active) return;
         setCandles(data);
@@ -176,16 +384,37 @@ export default function App() {
       });
   }, [loadingOlder, hasMoreOlder, candles, symbol, interval]);
 
-  // Escape resets drawing tool
+  // Global keyboard shortcuts for drawings (Esc, Delete/Backspace, Ctrl+Z, Ctrl+Y)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && activeTool !== "cursor") {
-        setActiveTool("cursor");
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target !== null &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT");
+      if (isTyping) return;
+
+      if (e.key === "Escape") {
+        if (activeTool !== "cursor") setActiveTool("cursor");
+        if (selectedDrawingId) setSelectedDrawingId(null);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedDrawingId && !drawingsLocked) {
+        e.preventDefault();
+        removeDrawing(selectedDrawingId);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        if (e.shiftKey) {
+          e.preventDefault();
+          redo();
+        } else {
+          e.preventDefault();
+          undo();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redo();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeTool]);
+  }, [activeTool, selectedDrawingId, drawingsLocked, removeDrawing, setSelectedDrawingId, undo, redo]);
 
   // Bottom drawer drag resize
   useEffect(() => {
@@ -291,14 +520,29 @@ export default function App() {
         <div className="tv-shell">
           <LeftDrawingBar
             activeTool={activeTool}
+            drawingColor={drawingColor}
+            magnetMode={magnetMode}
+            stayInDrawMode={stayInDrawMode}
+            drawingsLocked={drawingsLocked}
+            drawingsHidden={drawingsHidden}
+            canUndo={canUndo}
+            canRedo={canRedo}
             showVolume={showVolume}
-            logScale={logScale}
-            drawingCount={drawingCount}
+            priceScaleMode={priceScaleMode}
+            drawingCount={drawings.length}
             onToolChange={setActiveTool}
+            onColorChange={setDrawingColor}
+            onToggleMagnet={() => setMagnetMode((v) => !v)}
+            onToggleStayInDrawMode={() => setStayInDrawMode((v) => !v)}
+            onToggleLock={() => setDrawingsLocked((v) => !v)}
+            onToggleHide={() => setDrawingsHidden((v) => !v)}
+            onUndo={undo}
+            onRedo={redo}
             onToggleVolume={() => setShowVolume((v) => !v)}
-            onToggleLogScale={() => setLogScale((v) => !v)}
+            onPriceScaleModeChange={setPriceScaleMode}
             onFitContent={() => setFitSignal((n) => n + 1)}
-            onClearDrawings={() => setClearDrawingsSignal((n) => n + 1)}
+            onScreenshot={() => setScreenshotSignal((n) => n + 1)}
+            onClearDrawings={clearDrawings}
           />
 
           <div className="tv-center-col">
@@ -307,8 +551,15 @@ export default function App() {
               interval={interval}
               chartStyle={chartStyle}
               activeTool={activeTool}
+              drawingColor={drawingColor}
+              magnetMode={magnetMode}
+              stayInDrawMode={stayInDrawMode}
+              drawingsLocked={drawingsLocked}
+              drawingsHidden={drawingsHidden}
+              drawings={drawings}
+              selectedDrawingId={selectedDrawingId}
               showVolume={showVolume}
-              logScale={logScale}
+              priceScaleMode={priceScaleMode}
               candles={candles}
               liveTick={latestTicks[symbol] ?? null}
               loading={chartLoading}
@@ -316,18 +567,25 @@ export default function App() {
               error={chartError}
               activeIndicators={activeIndicators}
               fitSignal={fitSignal}
-              clearDrawingsSignal={clearDrawingsSignal}
-              onDrawingCountChange={setDrawingCount}
+              screenshotSignal={screenshotSignal}
               onToolComplete={() => setActiveTool("cursor")}
+              onSelectDrawing={setSelectedDrawingId}
+              onAddDrawing={addDrawing}
+              onUpdateDrawing={updateDrawing}
+              onDuplicateDrawing={duplicateDrawing}
+              onDeleteDrawing={removeDrawing}
               onLoadOlder={handleLoadOlder}
               onRetryLoad={() => setLoadTrigger((n) => n + 1)}
               onToggleIndicatorVisibility={toggleVisibility}
               onOpenIndicatorSettings={setSettingsTarget}
               onEditIndicatorCode={handleEditActiveIndicator}
               onRemoveIndicator={removeFromChart}
+              onViewportAnchorChange={(anchor) => {
+                viewportAnchorRef.current = anchor;
+              }}
             />
 
-            {drawerOpen && (
+            {activeDrawer !== "none" && (
               <div className="tv-drawer-wrap" style={{ height: drawerHeight }}>
                 <div
                   className="tv-drawer-resizer"
@@ -335,36 +593,71 @@ export default function App() {
                     resizingRef.current = { startY: e.clientY, startH: drawerHeight };
                   }}
                 />
-                <PineTerminal
-                  mode="drawer"
-                  draft={pineDraft}
-                  savedIndicators={savedIndicators}
-                  activeIndicators={activeIndicators}
-                  candles={pineCandles}
-                  context={pineContext}
-                  backendSynced={backendSynced}
-                  onDraftChange={setPineDraft}
-                  onSave={saveIndicator}
-                  onDelete={deleteSavedIndicator}
-                  onDuplicate={duplicateSavedIndicator}
-                  onAddOrUpdateChart={updateOrAddOnChart}
-                  onMaximizeToFull={() => {
-                    setDrawerOpen(false);
-                    setViewMode("pine");
-                  }}
-                  onCloseDrawer={() => setDrawerOpen(false)}
-                />
+                {activeDrawer === "pine" ? (
+                  <PineTerminal
+                    mode="drawer"
+                    draft={pineDraft}
+                    savedIndicators={savedIndicators}
+                    activeIndicators={activeIndicators}
+                    candles={pineCandles}
+                    context={pineContext}
+                    backendSynced={backendSynced}
+                    onDraftChange={setPineDraft}
+                    onSave={saveIndicator}
+                    onDelete={deleteSavedIndicator}
+                    onDuplicate={duplicateSavedIndicator}
+                    onAddOrUpdateChart={updateOrAddOnChart}
+                    onMaximizeToFull={() => {
+                      setActiveDrawer("none");
+                      setViewMode("pine");
+                    }}
+                    onCloseDrawer={() => setActiveDrawer("none")}
+                  />
+                ) : (
+                  <DemoTradesPanel
+                    trades={allDemoTrades}
+                    summary={allDemoSummary}
+                    activeSymbol={symbol}
+                    symbols={SYMBOLS}
+                    stakeUsd={demoStakeUsd}
+                    onStakeChange={handleStakeChange}
+                    onSelectTrade={handleSelectDemoTrade}
+                    onDeleteTrade={handleDeleteDemoTrade}
+                    onCloseDrawer={() => setActiveDrawer("none")}
+                  />
+                )}
               </div>
             )}
 
             <footer className="tv-bottom-bar">
               <button
                 type="button"
-                className={`tv-bottom-tab ${drawerOpen ? "active" : ""}`}
-                onClick={() => setDrawerOpen((v) => !v)}
+                className={`tv-bottom-tab ${activeDrawer === "pine" ? "active" : ""}`}
+                onClick={() => setActiveDrawer((curr) => (curr === "pine" ? "none" : "pine"))}
               >
                 <Code2 size={13} />
                 <span>Pine Editor</span>
+              </button>
+              <button
+                type="button"
+                className={`tv-bottom-tab ${activeDrawer === "trades" ? "active" : ""}`}
+                onClick={() => setActiveDrawer((curr) => (curr === "trades" ? "none" : "trades"))}
+              >
+                <Wallet size={13} />
+                <span>Demo Trades ({allDemoSummary.totalTrades})</span>
+                {allDemoSummary.totalTrades > 0 && (
+                  <span
+                    className={`tv-bottom-pnl-pill tabular-nums ${
+                      allDemoSummary.netPnlUsd > 0
+                        ? "pos"
+                        : allDemoSummary.netPnlUsd < 0
+                          ? "neg"
+                          : ""
+                    }`}
+                  >
+                    {formatDemoUsd(allDemoSummary.netPnlUsd)}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -375,7 +668,7 @@ export default function App() {
               </button>
               <div className="tv-bottom-spacer" />
               <span className="tv-bottom-meta tabular-nums">
-                {candles.length} bars · UTC · {savedIndicators.length} saved script(s)
+                {candles.length} bars · {drawings.length} drawing(s) · {savedIndicators.length} script(s)
               </span>
             </footer>
           </div>

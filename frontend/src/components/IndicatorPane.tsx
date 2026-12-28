@@ -161,9 +161,13 @@ export default function IndicatorPane({
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(rangeHandler);
 
+    let lastWidth = Math.floor(el.clientWidth);
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        chart.applyOptions({ width: entry.contentRect.width });
+        const nextW = Math.floor(entry.contentRect.width);
+        if (nextW <= 0 || nextW === lastWidth) continue;
+        lastWidth = nextW;
+        chart.applyOptions({ width: nextW });
       }
     });
     observer.observe(el);

@@ -12,7 +12,33 @@ export type CandleInterval =
 
 export type ChartStyle = "candles" | "hollow" | "line" | "area";
 
-export type DrawingTool = "cursor" | "hline" | "trendline" | "measure";
+export type DrawingTool =
+  | "cursor"
+  | "trendline"
+  | "ray"
+  | "extended"
+  | "hline"
+  | "hray"
+  | "vline"
+  | "channel"
+  | "fib_retracement"
+  | "fib_extension"
+  | "rectangle"
+  | "ellipse"
+  | "triangle"
+  | "arrow"
+  | "brush"
+  | "path"
+  | "text"
+  | "callout"
+  | "price_label"
+  | "long_position"
+  | "short_position"
+  | "price_range"
+  | "date_range"
+  | "measure";
+
+export type PriceScaleModeType = "normal" | "log" | "percent";
 
 export type AppViewMode = "chart" | "pine";
 

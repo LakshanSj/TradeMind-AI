@@ -10,6 +10,7 @@ import type {
 const STALE_AFTER_MS = 25_000;
 const MAX_BACKOFF_MS = 30_000;
 const TICKER_REFRESH_MS = 20_000;
+const TICK_FLUSH_MS = 350;
 
 function isKlineEvent(msg: MarketSocketMessage): msg is LiveKlineEvent {
   return msg.type !== "heartbeat" && "close" in msg;
@@ -38,21 +39,83 @@ export function useMarketStreams(symbols: readonly string[]) {
   );
   const [latestTicks, setLatestTicks] = useState<Record<string, LiveKlineEvent>>({});
   const lastSeenRef = useRef<Record<string, number>>({});
+  const pendingTicksRef = useRef<Record<string, LiveKlineEvent>>({});
 
   useEffect(() => {
     let active = true;
     const sockets: WebSocket[] = [];
     const retryTimers: number[] = [];
+    let flushTimer: number | null = null;
+
+    const flushPendingTicks = () => {
+      flushTimer = null;
+      if (!active) return;
+      const batch = pendingTicksRef.current;
+      const entries = Object.entries(batch);
+      if (entries.length === 0) return;
+      pendingTicksRef.current = {};
+      const now = Date.now();
+
+      setMarkets((prev) => {
+        const next = { ...prev };
+        for (const [sym, parsed] of entries) {
+          const current = next[sym] ?? emptyMarketState(sym);
+          const refOpen =
+            current.change24hAbs !== null && current.price !== null
+              ? current.price - current.change24hAbs
+              : null;
+          const nextAbs = refOpen !== null ? parsed.close - refOpen : current.change24hAbs;
+          const nextPct =
+            refOpen !== null && refOpen > 0
+              ? ((parsed.close - refOpen) / refOpen) * 100
+              : current.change24hPct;
+          next[sym] = {
+            ...current,
+            price: parsed.close,
+            openPrice: parsed.open,
+            change24hAbs: nextAbs,
+            change24hPct: nextPct,
+            lastUpdatedMs: now,
+            status: "live",
+            error: null,
+          };
+        }
+        return next;
+      });
+
+      setLatestTicks((prev) => {
+        const next = { ...prev };
+        for (const [sym, parsed] of entries) {
+          next[sym] = parsed;
+        }
+        return next;
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = window.setTimeout(flushPendingTicks, TICK_FLUSH_MS);
+    };
 
     const updateSymbol = (symbol: string, patch: Partial<SymbolMarketState>) => {
       if (!active) return;
-      setMarkets((prev) => ({
-        ...prev,
-        [symbol]: {
-          ...(prev[symbol] ?? emptyMarketState(symbol)),
-          ...patch,
-        },
-      }));
+      setMarkets((prev) => {
+        const current = prev[symbol] ?? emptyMarketState(symbol);
+        if (
+          patch.status !== undefined &&
+          Object.keys(patch).length === 1 &&
+          current.status === patch.status
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [symbol]: {
+            ...current,
+            ...patch,
+          },
+        };
+      });
     };
 
     const hydrateTickers = async () => {
@@ -60,19 +123,27 @@ export function useMarketStreams(symbols: readonly string[]) {
         const tickers = await getTickers24h();
         if (!active) return;
         const now = Date.now();
-        for (const t of tickers) {
-          if (!symbols.includes(t.symbol)) continue;
-          updateSymbol(t.symbol, {
-            price: t.last_price,
-            change24hPct: t.price_change_percent,
-            change24hAbs: t.price_change,
-            high24h: t.high_price,
-            low24h: t.low_price,
-            volume24h: t.volume,
-            quoteVolume24h: t.quote_volume,
-            lastUpdatedMs: now,
-          });
-        }
+        setMarkets((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const t of tickers) {
+            if (!symbols.includes(t.symbol)) continue;
+            const current = next[t.symbol] ?? emptyMarketState(t.symbol);
+            next[t.symbol] = {
+              ...current,
+              price: t.last_price,
+              change24hPct: t.price_change_percent,
+              change24hAbs: t.price_change,
+              high24h: t.high_price,
+              low24h: t.low_price,
+              volume24h: t.volume,
+              quoteVolume24h: t.quote_volume,
+              lastUpdatedMs: now,
+            };
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
       } catch {
         // Fallback to per-symbol latest candle hydration below
       }
@@ -96,32 +167,14 @@ export function useMarketStreams(symbols: readonly string[]) {
           const now = Date.now();
           lastSeenRef.current[symbol] = now;
           if (isKlineEvent(parsed)) {
-            setMarkets((prev) => {
-              const current = prev[symbol] ?? emptyMarketState(symbol);
-              const refOpen =
-                current.change24hAbs !== null && current.price !== null
-                  ? current.price - current.change24hAbs
-                  : null;
-              const nextAbs = refOpen !== null ? parsed.close - refOpen : current.change24hAbs;
-              const nextPct =
-                refOpen !== null && refOpen > 0
-                  ? ((parsed.close - refOpen) / refOpen) * 100
-                  : current.change24hPct;
-              return {
-                ...prev,
-                [symbol]: {
-                  ...current,
-                  price: parsed.close,
-                  openPrice: parsed.open,
-                  change24hAbs: nextAbs,
-                  change24hPct: nextPct,
-                  lastUpdatedMs: now,
-                  status: "live",
-                  error: null,
-                },
-              };
-            });
-            setLatestTicks((prev) => ({ ...prev, [symbol]: parsed }));
+            const hadPending = Object.keys(pendingTicksRef.current).length > 0;
+            pendingTicksRef.current[symbol] = parsed;
+            if (!hadPending && flushTimer === null) {
+              flushPendingTicks();
+              flushTimer = window.setTimeout(flushPendingTicks, TICK_FLUSH_MS);
+            } else {
+              scheduleFlush();
+            }
           } else {
             updateSymbol(symbol, { status: "live" });
           }
@@ -195,6 +248,11 @@ export function useMarketStreams(symbols: readonly string[]) {
 
     return () => {
       active = false;
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pendingTicksRef.current = {};
       window.clearInterval(tickerTimer);
       window.clearInterval(staleInterval);
       retryTimers.forEach((id) => window.clearTimeout(id));

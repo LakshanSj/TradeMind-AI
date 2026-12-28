@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BUILTIN_INDICATORS, compileAndRunPine } from "../pine";
 import {
   createIndicator as apiCreateIndicator,
@@ -98,6 +98,7 @@ function genId(prefix: string): string {
 export function useIndicators(candles: PineCandle[], context: PineContext) {
   const [savedIndicators, setSavedIndicators] = useState<SavedIndicator[]>(() => readLocalSaved());
   const [backendSynced, setBackendSynced] = useState<boolean>(false);
+  const lastPersistedActiveRef = useRef<string>("");
   const [activeIndicators, setActiveIndicators] = useState<ActiveChartIndicator[]>(() => {
     const persisted = readLocalActive();
     if (persisted.length > 0) {
@@ -140,26 +141,43 @@ export function useIndicators(candles: PineCandle[], context: PineContext) {
     };
   }, []);
 
-  // Persist active chart setup
+  // Persist active chart setup only when config actually changes (skip result-only updates)
   useEffect(() => {
+    const compact = activeIndicators.map((item) => ({
+      instanceId: item.instanceId,
+      indicatorId: item.indicatorId,
+      name: item.name,
+      code: item.code,
+      visible: item.visible,
+      inputOverrides: item.inputOverrides,
+    }));
+    const serialized = JSON.stringify(compact);
+    if (serialized === lastPersistedActiveRef.current) return;
+    lastPersistedActiveRef.current = serialized;
     writeLocalActive(activeIndicators);
   }, [activeIndicators]);
 
   // Recompute active indicator outputs whenever candles, context, or active list code/overrides change
   useEffect(() => {
-    setActiveIndicators((prev) =>
-      prev.map((item) => {
-        if (candles.length === 0) {
-          return item;
-        }
+    setActiveIndicators((prev) => {
+      if (candles.length === 0) {
+        let changed = false;
+        const cleared = prev.map((item) => {
+          if (item.result === null) return item;
+          changed = true;
+          return { ...item, result: null };
+        });
+        return changed ? cleared : prev;
+      }
+      return prev.map((item) => {
         const result = compileAndRunPine(item.code, candles, item.inputOverrides, context);
         return {
           ...item,
           name: result.ok ? result.title || item.name : item.name,
           result,
         };
-      })
-    );
+      });
+    });
   }, [candles, context.symbol, context.interval]);
 
   const saveIndicator = useCallback(
