@@ -15,6 +15,8 @@ import {
   useDrawings,
   writeStoredDrawings,
 } from "./hooks/useDrawings";
+import { useFavorites } from "./hooks/useFavorites";
+import { useFuturesCatalog } from "./hooks/useFuturesCatalog";
 import { useIndicators } from "./hooks/useIndicators";
 import { useMarketStreams } from "./hooks/useMarketStreams";
 import { STARTER_PINE_TEMPLATE } from "./pine";
@@ -105,6 +107,7 @@ export default function App() {
   const [demoStakeUsd, setDemoStakeUsd] = useState<number>(loadDemoStake);
   const [drawingsVersion, setDrawingsVersion] = useState<number>(0);
   const [remoteHydrateVersion, setRemoteHydrateVersion] = useState<number>(0);
+  const [trackedTradeSymbols, setTrackedTradeSymbols] = useState<string[]>([]);
   const outcomeCacheRef = useRef<DemoTradeOutcomeCache>(loadDemoOutcomes());
   const pendingSelectDrawingIdRef = useRef<string | null>(null);
   const lastSyncedTradesSigRef = useRef<string>("");
@@ -132,11 +135,36 @@ export default function App() {
     overlay: true,
   });
 
+  const { favorites, favoriteSet, isFavorite, toggleFavorite } = useFavorites();
+  const { coins: futuresCoins, loading: catalogLoading, refresh: refreshFuturesCatalog } = useFuturesCatalog();
+
+  // Favorites float to the top of the Watchlist; active symbol is always streamed
+  const watchlistSymbols = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (s: string) => {
+      const upper = s.trim().toUpperCase();
+      if (!upper || seen.has(upper)) return;
+      seen.add(upper);
+      ordered.push(upper);
+    };
+    for (const f of favorites) add(f);
+    for (const s of SYMBOLS) add(s);
+    add(symbol);
+    return ordered;
+  }, [favorites, symbol]);
+
+  // All symbols that may contain persisted drawings / Demo Trades
+  const allTrackedSymbols = useMemo(() => {
+    const set = new Set<string>([...watchlistSymbols, ...trackedTradeSymbols]);
+    return Array.from(set);
+  }, [watchlistSymbols, trackedTradeSymbols]);
+
   const resizingRef = useRef<{ startY: number; startH: number } | null>(null);
   const lastCandleKeyRef = useRef<string>("");
   const lastLoadedSymbolRef = useRef<string>(symbol);
   const viewportAnchorRef = useRef<ChartViewportAnchor | null>(null);
-  const { markets, latestTicks } = useMarketStreams(SYMBOLS);
+  const { markets, latestTicks } = useMarketStreams(watchlistSymbols);
 
   const {
     drawings,
@@ -161,21 +189,28 @@ export default function App() {
       .then((records) => {
         if (!active) return;
         const remoteBySym: Record<string, typeof drawings> = {};
+        const discoveredExtras = new Set<string>();
         for (const s of SYMBOLS) remoteBySym[s] = [];
         for (const rec of records) {
           const sym = rec.symbol.toUpperCase();
           if (!remoteBySym[sym]) remoteBySym[sym] = [];
           remoteBySym[sym].push(rec.payload);
+          if (!SYMBOLS.includes(sym)) discoveredExtras.add(sym);
         }
 
+        const symsToMerge = Array.from(new Set([...SYMBOLS, ...discoveredExtras]));
         const toUpload: Array<{ symbol: string; drawing: (typeof drawings)[number] }> = [];
-        for (const s of SYMBOLS) {
+        for (const s of symsToMerge) {
           const remoteList = remoteBySym[s] ?? [];
           const remoteIds = new Set(remoteList.map((d) => d.id));
           const localList = readStoredDrawings(s);
           const localOnly = localList.filter((d) => !remoteIds.has(d.id));
           for (const d of localOnly) toUpload.push({ symbol: s, drawing: d });
           writeStoredDrawings(s, [...remoteList, ...localOnly]);
+        }
+
+        if (discoveredExtras.size > 0) {
+          setTrackedTradeSymbols((prev) => Array.from(new Set([...prev, ...discoveredExtras])));
         }
 
         if (toUpload.length > 0) {
@@ -232,18 +267,18 @@ export default function App() {
 
   const inactiveStoredDrawings = useMemo(() => {
     const map: Record<string, ReturnType<typeof readStoredDrawings>> = {};
-    for (const s of SYMBOLS) {
+    for (const s of allTrackedSymbols) {
       if (s === symbol) continue;
       map[s] = readStoredDrawings(s);
     }
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, drawingsVersion]);
+  }, [symbol, drawingsVersion, allTrackedSymbols]);
 
   const allDemoTrades = useMemo<DemoTradeRow[]>(() => {
     const intervalSec = INTERVAL_SECONDS[interval];
     const rows: DemoTradeRow[] = [];
-    for (const s of SYMBOLS) {
+    for (const s of allTrackedSymbols) {
       const list = s === symbol ? drawings : (inactiveStoredDrawings[s] ?? []);
       const lastPrice = latestTicks[s]?.close ?? markets[s]?.price ?? null;
       const symCandles = s === symbol ? pineCandles : undefined;
@@ -263,7 +298,7 @@ export default function App() {
     }
     rows.sort((a, b) => b.entryTime - a.entryTime);
     return rows;
-  }, [symbol, interval, drawings, inactiveStoredDrawings, pineCandles, latestTicks, markets, demoStakeUsd]);
+  }, [symbol, interval, allTrackedSymbols, drawings, inactiveStoredDrawings, pineCandles, latestTicks, markets, demoStakeUsd]);
 
   const allDemoSummary = useMemo(
     () => summarizeDemoTrades(allDemoTrades, demoStakeUsd),
@@ -532,13 +567,13 @@ export default function App() {
   }, []);
 
   const overallStatus: ConnectionState = useMemo(() => {
-    const statuses = SYMBOLS.map((s) => markets[s]?.status ?? "connecting");
+    const statuses = watchlistSymbols.map((s) => markets[s]?.status ?? "connecting");
     if (statuses.every((s) => s === "live")) return "live";
     if (statuses.some((s) => s === "error")) return "error";
     if (statuses.some((s) => s === "stale")) return "stale";
     if (statuses.some((s) => s === "reconnecting")) return "reconnecting";
     return "connecting";
-  }, [markets]);
+  }, [markets, watchlistSymbols]);
 
   const openInPineTerminal = useCallback(
     (ind: {
@@ -586,6 +621,8 @@ export default function App() {
         watchlistOpen={watchlistOpen}
         overallStatus={overallStatus}
         backendHealthy={backendHealthy}
+        isFavorite={isFavorite(symbol)}
+        onToggleFavorite={() => toggleFavorite(symbol, "futures")}
         onOpenSymbolSearch={() => setSymbolModalOpen(true)}
         onIntervalChange={setInterval}
         onChartStyleChange={setChartStyle}
@@ -719,7 +756,7 @@ export default function App() {
                     trades={allDemoTrades}
                     summary={allDemoSummary}
                     activeSymbol={symbol}
-                    symbols={SYMBOLS}
+                    symbols={allTrackedSymbols}
                     stakeUsd={demoStakeUsd}
                     onStakeChange={handleStakeChange}
                     onSelectTrade={handleSelectDemoTrade}
@@ -782,9 +819,13 @@ export default function App() {
                 aria-hidden="true"
               />
               <WatchlistSidebar
-                symbols={SYMBOLS}
+                symbols={watchlistSymbols}
+                futuresCoins={futuresCoins}
                 activeSymbol={symbol}
                 markets={markets}
+                favorites={favoriteSet}
+                onToggleFavorite={toggleFavorite}
+                onOpenFullSearch={() => setSymbolModalOpen(true)}
                 onSelectSymbol={(nextSym) => {
                   setSymbol(nextSym);
                   if (typeof window !== "undefined" && window.innerWidth < 900) {
@@ -799,9 +840,14 @@ export default function App() {
 
       <SymbolSearchModal
         open={symbolModalOpen}
-        symbols={SYMBOLS}
+        symbols={watchlistSymbols}
+        futuresCoins={futuresCoins}
+        catalogLoading={catalogLoading}
         activeSymbol={symbol}
         markets={markets}
+        favorites={favoriteSet}
+        onToggleFavorite={toggleFavorite}
+        onRefreshCatalog={() => void refreshFuturesCatalog()}
         onSelect={setSymbol}
         onClose={() => setSymbolModalOpen(false)}
       />

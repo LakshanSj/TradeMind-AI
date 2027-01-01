@@ -20,10 +20,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.binance_client import (
     INTERVAL_SECONDS,
+    fetch_binance_futures_markets,
     fetch_binance_klines,
     fetch_binance_tickers_24h,
 )
 from app.drawings_routes import drawings_router, trades_router
+from app.favorites_routes import favorites_router
 from app.pine_routes import router as pine_router
 
 logger = logging.getLogger("trademind.api")
@@ -39,6 +41,8 @@ HEARTBEAT_SECONDS = 15
 DEFAULT_WATCHLIST = ["BTCUSDT", "ETHUSDT", "ENAUSDT", "BNBUSDT", "XRPUSDT"]
 TICKERS_CACHE_KEY = "market:tickers:24h"
 TICKERS_CACHE_TTL_SEC = 15
+FUTURES_CATALOG_CACHE_KEY = "market:futures:catalog"
+FUTURES_CATALOG_TTL_SEC = 45
 
 BOOTSTRAP_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS assets (
@@ -106,6 +110,13 @@ CREATE TABLE IF NOT EXISTS demo_trades (
 
 CREATE INDEX IF NOT EXISTS idx_demo_trades_symbol_entry
     ON demo_trades (symbol, entry_time DESC);
+
+CREATE TABLE IF NOT EXISTS favorite_coins (
+    symbol      VARCHAR(30) PRIMARY KEY,
+    market_type VARCHAR(20) NOT NULL DEFAULT 'futures',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 """
 
 BOOTSTRAP_ASSETS_SQL = """
@@ -162,6 +173,7 @@ async def lifespan(app: FastAPI):
         redis.from_url(REDIS_URL, decode_responses=True) if REDIS_URL else None
     )
     app.state.tickers_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+    app.state.futures_catalog_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     app.state.http = httpx.AsyncClient(timeout=15.0)
     await _bootstrap_db(app.state.db)
     try:
@@ -193,6 +205,7 @@ app.add_middleware(
 app.include_router(pine_router)
 app.include_router(drawings_router)
 app.include_router(trades_router)
+app.include_router(favorites_router)
 
 
 def _normalize_dt_key(val: Any) -> int:
@@ -237,32 +250,99 @@ async def list_assets() -> list[dict]:
     return [dict(r) for r in rows]
 
 
-@app.get("/api/v1/market/tickers")
-async def get_market_tickers() -> list[dict]:
-    """24h ticker summary for active Binance symbols (Redis-cached 15s, or in-memory when Redis is unset)."""
+async def _get_futures_catalog() -> list[dict[str, Any]]:
     if app.state.redis is not None:
         try:
-            cached = await app.state.redis.get(TICKERS_CACHE_KEY)
+            cached = await app.state.redis.get(FUTURES_CATALOG_CACHE_KEY)
             if cached:
                 return json.loads(cached)
         except Exception:
-            logger.warning("Redis cache read failed for tickers")
+            logger.warning("Redis cache read failed for futures catalog")
     else:
-        cache = app.state.tickers_cache
-        if cache["data"] is not None and (time.monotonic() - cache["ts"]) < TICKERS_CACHE_TTL_SEC:
+        cache = app.state.futures_catalog_cache
+        if cache["data"] is not None and (time.monotonic() - cache["ts"]) < FUTURES_CATALOG_TTL_SEC:
             return cache["data"]
 
-    symbols = await _active_symbols_list()
+    catalog = await fetch_binance_futures_markets(app.state.http)
+    if catalog:
+        if app.state.redis is not None:
+            try:
+                await app.state.redis.setex(
+                    FUTURES_CATALOG_CACHE_KEY,
+                    FUTURES_CATALOG_TTL_SEC,
+                    json.dumps(catalog),
+                )
+            except Exception:
+                logger.warning("Redis cache write failed for futures catalog")
+        else:
+            app.state.futures_catalog_cache = {"ts": time.monotonic(), "data": catalog}
+    return catalog
+
+
+@app.get("/api/v1/market/futures/search")
+async def search_futures_markets(
+    q: str = Query(default="", max_length=40),
+    limit: int = Query(default=200, ge=1, le=600),
+) -> list[dict[str, Any]]:
+    """Search active Binance USD-M USDT perpetual futures markets (with Spot fallback)."""
     try:
-        tickers = await fetch_binance_tickers_24h(app.state.http, symbols)
+        catalog = await _get_futures_catalog()
+    except Exception as exc:
+        logger.warning("Futures market catalog unavailable: %s", exc)
+        return []
+
+    query = q.strip().upper()
+    if not query:
+        return catalog[:limit]
+
+    prefix_matches: list[dict[str, Any]] = []
+    substr_matches: list[dict[str, Any]] = []
+    for item in catalog:
+        sym = str(item.get("symbol", "")).upper()
+        base = str(item.get("base_asset", "")).upper()
+        if sym.startswith(query) or base.startswith(query):
+            prefix_matches.append(item)
+        elif query in sym or query in base:
+            substr_matches.append(item)
+    return (prefix_matches + substr_matches)[:limit]
+
+
+@app.get("/api/v1/market/tickers")
+async def get_market_tickers(
+    symbols: str | None = Query(default=None, max_length=1500),
+) -> list[dict]:
+    """24h ticker summary for requested or active Binance symbols."""
+    custom_symbols = (
+        list(dict.fromkeys(s.strip().upper() for s in symbols.split(",") if s.strip() and re.fullmatch(SYMBOL_RE, s.strip())))
+        if symbols
+        else None
+    )
+
+    if custom_symbols is None:
+        if app.state.redis is not None:
+            try:
+                cached = await app.state.redis.get(TICKERS_CACHE_KEY)
+                if cached:
+                    return json.loads(cached)
+            except Exception:
+                logger.warning("Redis cache read failed for tickers")
+        else:
+            cache = app.state.tickers_cache
+            if cache["data"] is not None and (time.monotonic() - cache["ts"]) < TICKERS_CACHE_TTL_SEC:
+                return cache["data"]
+
+    target_symbols = custom_symbols if custom_symbols else await _active_symbols_list()
+    try:
+        tickers = await fetch_binance_tickers_24h(app.state.http, target_symbols)
         if tickers:
-            if app.state.redis is not None:
-                try:
-                    await app.state.redis.setex(TICKERS_CACHE_KEY, TICKERS_CACHE_TTL_SEC, json.dumps(tickers))
-                except Exception:
-                    logger.warning("Redis cache write failed for tickers")
-            else:
-                app.state.tickers_cache = {"ts": time.monotonic(), "data": tickers}
+            if custom_symbols is None:
+                if app.state.redis is not None:
+                    try:
+                        await app.state.redis.setex(TICKERS_CACHE_KEY, TICKERS_CACHE_TTL_SEC, json.dumps(tickers))
+                    except Exception:
+                        logger.warning("Redis cache write failed for tickers")
+                else:
+                    app.state.tickers_cache = {"ts": time.monotonic(), "data": tickers}
             return tickers
     except Exception as exc:
         logger.warning("Binance 24h ticker fetch failed; falling back to DB: %s", exc)
@@ -270,7 +350,7 @@ async def get_market_tickers() -> list[dict]:
     # Fallback: construct summary from latest closed candles in TimescaleDB
     fallback: list[dict] = []
     async with app.state.db.acquire() as conn:
-        for sym in symbols:
+        for sym in target_symbols:
             row = await conn.fetchrow(
                 """
                 SELECT c.open, c.high, c.low, c.close, c.volume
@@ -305,6 +385,7 @@ async def get_candles(
     interval: Interval = "1m",
     limit: int = Query(500, ge=1, le=1500),
     before: int | None = Query(None, ge=0),
+    market: Literal["futures", "spot"] = "futures",
 ) -> list[dict]:
     """Candles oldest first. Supplements TimescaleDB with on-demand Binance REST history."""
     sym = symbol.upper()
@@ -366,6 +447,7 @@ async def get_candles(
                 interval,
                 limit=fetch_limit,
                 end_time_ms=end_time_ms,
+                market=market,
             )
             if asset_id is not None and closed_tuples:
                 records = [(asset_id, interval, *c) for c in closed_tuples]

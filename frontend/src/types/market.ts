@@ -51,7 +51,45 @@ export const SYMBOL_NAMES: Record<string, string> = {
   BNBUSDT: "BNB",
   XRPUSDT: "XRP",
   SOLUSDT: "Solana",
+  DOGEUSDT: "Dogecoin",
+  SUIUSDT: "Sui",
+  AVAXUSDT: "Avalanche",
+  LINKUSDT: "Chainlink",
+  ADAUSDT: "Cardano",
+  DOTUSDT: "Polkadot",
+  LTCUSDT: "Litecoin",
+  TRXUSDT: "TRON",
+  NEARUSDT: "NEAR Protocol",
+  APTUSDT: "Aptos",
+  ARBUSDT: "Arbitrum",
+  OPUSDT: "Optimism",
+  WIFUSDT: "dogwifhat",
+  "1000PEPEUSDT": "Pepe (1000x)",
+  "1000SHIBUSDT": "Shiba Inu (1000x)",
+  AAVEUSDT: "Aave",
+  UNIUSDT: "Uniswap",
+  TONUSDT: "Toncoin",
+  TAOUSDT: "Bittensor",
+  WLDUSDT: "Worldcoin",
+  INJUSDT: "Injective",
+  ATOMUSDT: "Cosmos",
+  BCHUSDT: "Bitcoin Cash",
 };
+
+export interface FuturesCoin {
+  symbol: string;
+  base_asset: string;
+  quote_asset: string;
+  market_type: "futures" | "spot";
+  contract_type: string;
+  last_price: number | null;
+  price_change: number | null;
+  price_change_percent: number | null;
+  high_price: number | null;
+  low_price: number | null;
+  volume: number | null;
+  quote_volume: number | null;
+}
 
 export const INTERVAL_SECONDS: Record<CandleInterval, number> = {
   "1m": 60,

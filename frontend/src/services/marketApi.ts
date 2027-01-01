@@ -1,5 +1,13 @@
 import type { ChartDrawing } from "../types/drawings";
-import type { Asset, CandleBar, CandleInterval, HealthResponse, Ticker24h } from "../types/market";
+import {
+  WATCHLIST_SYMBOLS,
+  type Asset,
+  type CandleBar,
+  type CandleInterval,
+  type FuturesCoin,
+  type HealthResponse,
+  type Ticker24h,
+} from "../types/market";
 import type { SavedIndicator } from "../types/pine";
 import type { DemoTradeRow } from "../utils/demoTrades";
 
@@ -7,6 +15,7 @@ const API_URL = ((import.meta.env.VITE_API_URL as string | undefined) ?? "http:/
 const LIVE_WS_SOURCE = (import.meta.env.VITE_LIVE_WS_SOURCE as string | undefined) ?? "backend";
 
 export const isDirectBinanceWs = LIVE_WS_SOURCE === "binance";
+const BACKEND_COLLECTOR_SYMBOLS = new Set<string>(WATCHLIST_SYMBOLS);
 
 function toWsBaseUrl(httpUrl: string): string {
   if (httpUrl.startsWith("https://")) {
@@ -34,12 +43,61 @@ export async function getAssets(): Promise<Asset[]> {
   return (await response.json()) as Asset[];
 }
 
-export async function getTickers24h(): Promise<Ticker24h[]> {
-  const response = await fetch(`${API_URL}/api/v1/market/tickers`);
+export async function getTickers24h(symbols?: readonly string[]): Promise<Ticker24h[]> {
+  const qs =
+    symbols && symbols.length > 0
+      ? `?symbols=${encodeURIComponent(symbols.map((s) => s.toUpperCase()).join(","))}`
+      : "";
+  const response = await fetch(`${API_URL}/api/v1/market/tickers${qs}`);
   if (!response.ok) {
     throw new Error(`Unable to load 24h tickers (${response.status})`);
   }
   return (await response.json()) as Ticker24h[];
+}
+
+export async function searchFuturesMarkets(query = "", limit = 550): Promise<FuturesCoin[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (query.trim()) params.set("q", query.trim());
+
+  try {
+    const response = await fetch(`${API_URL}/api/v1/market/futures/search?${params}`);
+    if (response.ok) {
+      const data = (await response.json()) as FuturesCoin[];
+      if (Array.isArray(data) && data.length > 0) return data;
+    }
+  } catch {
+    // Fallback directly to Binance public Futures ticker endpoint
+  }
+
+  const direct = await fetch("https://fapi.binance.com/fapi/v1/ticker/24hr");
+  if (!direct.ok) {
+    throw new Error(`Unable to load Binance Futures markets (${direct.status})`);
+  }
+  const raw = (await direct.json()) as Array<Record<string, unknown>>;
+  const q = query.trim().toUpperCase();
+  const parsed: FuturesCoin[] = [];
+  for (const item of raw) {
+    const sym = String(item.symbol ?? "").toUpperCase();
+    if (!sym.endsWith("USDT")) continue;
+    const base = sym.slice(0, -4);
+    if (q && !sym.includes(q) && !base.includes(q)) continue;
+    parsed.push({
+      symbol: sym,
+      base_asset: base,
+      quote_asset: "USDT",
+      market_type: "futures",
+      contract_type: "PERPETUAL",
+      last_price: Number(item.lastPrice) || null,
+      price_change: Number(item.priceChange) || null,
+      price_change_percent: Number(item.priceChangePercent) || null,
+      high_price: Number(item.highPrice) || null,
+      low_price: Number(item.lowPrice) || null,
+      volume: Number(item.volume) || null,
+      quote_volume: Number(item.quoteVolume) || 0,
+    });
+  }
+  parsed.sort((a, b) => (b.quote_volume ?? 0) - (a.quote_volume ?? 0));
+  return parsed.slice(0, limit);
 }
 
 export async function getCandles(
@@ -63,11 +121,13 @@ export async function getCandles(
 }
 
 export function createMarketSocket(symbol: string): WebSocket {
-  if (isDirectBinanceWs) {
-    return new WebSocket(`wss://stream.binance.com:9443/ws/${encodeURIComponent(symbol.toLowerCase())}@kline_1m`);
+  const upper = symbol.toUpperCase();
+  // Use Binance USD-M Futures WS directly when in cloud mode or for coins outside the 5 backend collector symbols
+  if (isDirectBinanceWs || !BACKEND_COLLECTOR_SYMBOLS.has(upper)) {
+    return new WebSocket(`wss://fstream.binance.com/ws/${encodeURIComponent(upper.toLowerCase())}@kline_1m`);
   }
   const wsBase = toWsBaseUrl(API_URL);
-  return new WebSocket(`${wsBase}/ws/v1/market/${encodeURIComponent(symbol)}`);
+  return new WebSocket(`${wsBase}/ws/v1/market/${encodeURIComponent(upper)}`);
 }
 
 // Saved Pine Script indicator CRUD API
@@ -228,5 +288,61 @@ export async function syncDemoTradesApi(trades: DemoTradeRow[]): Promise<void> {
   });
   if (!response.ok) {
     throw new Error(`Unable to sync demo trades (${response.status})`);
+  }
+}
+
+// Persisted favorite (starred) coins API
+export interface RemoteFavoriteRecord {
+  symbol: string;
+  market_type: string;
+  sort_order: number;
+}
+
+export async function listFavoritesApi(): Promise<RemoteFavoriteRecord[]> {
+  const response = await fetch(`${API_URL}/api/v1/favorites`);
+  if (!response.ok) {
+    throw new Error(`Unable to load favorites (${response.status})`);
+  }
+  return (await response.json()) as RemoteFavoriteRecord[];
+}
+
+export async function addFavoriteApi(
+  symbol: string,
+  marketType: "futures" | "spot" = "futures"
+): Promise<void> {
+  const response = await fetch(`${API_URL}/api/v1/favorites/${encodeURIComponent(symbol.toUpperCase())}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ market_type: marketType }),
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to save favorite (${response.status})`);
+  }
+}
+
+export async function bulkAddFavoritesApi(symbols: string[]): Promise<void> {
+  if (symbols.length === 0) return;
+  const response = await fetch(`${API_URL}/api/v1/favorites/bulk`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      favorites: symbols.map((sym, idx) => ({
+        symbol: sym.toUpperCase(),
+        market_type: "futures",
+        sort_order: idx,
+      })),
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to sync favorites (${response.status})`);
+  }
+}
+
+export async function removeFavoriteApi(symbol: string): Promise<void> {
+  const response = await fetch(`${API_URL}/api/v1/favorites/${encodeURIComponent(symbol.toUpperCase())}`, {
+    method: "DELETE",
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Unable to remove favorite (${response.status})`);
   }
 }

@@ -10,6 +10,7 @@ import {
   PanelRightOpen,
   Search,
   Sparkles,
+  Star,
   TrendingUp,
 } from "lucide-react";
 import {
@@ -34,6 +35,8 @@ interface Props {
   watchlistOpen: boolean;
   overallStatus: ConnectionState;
   backendHealthy: boolean | null;
+  isFavorite: boolean;
+  onToggleFavorite: () => void;
   onOpenSymbolSearch: () => void;
   onIntervalChange: (interval: CandleInterval) => void;
   onChartStyleChange: (style: ChartStyle) => void;
@@ -51,6 +54,8 @@ export default function TopToolbar({
   watchlistOpen,
   overallStatus,
   backendHealthy,
+  isFavorite,
+  onToggleFavorite,
   onOpenSymbolSearch,
   onIntervalChange,
   onChartStyleChange,
@@ -88,11 +93,21 @@ export default function TopToolbar({
           type="button"
           className="tv-symbol-btn"
           onClick={onOpenSymbolSearch}
-          title="Search symbol"
+          title="Search Binance Futures coins"
         >
           <Search size={14} className="tv-muted-icon" />
           <span className="tv-symbol-btn-ticker">{symbol}</span>
-          <span className="tv-symbol-btn-name">{SYMBOL_NAMES[symbol] ?? "Crypto"}</span>
+          <span className="tv-symbol-btn-name">{SYMBOL_NAMES[symbol] ?? "Futures"}</span>
+        </button>
+
+        <button
+          type="button"
+          className={`tv-star-btn tv-topbar-star ${isFavorite ? "starred" : ""}`}
+          onClick={onToggleFavorite}
+          title={isFavorite ? "Remove from Favorites" : "Add to Favorites"}
+          aria-label={isFavorite ? `Unstar ${symbol}` : `Star ${symbol}`}
+        >
+          <Star size={14} fill={isFavorite ? "#f59e0b" : "none"} />
         </button>
 
         <span className="tv-divider" />

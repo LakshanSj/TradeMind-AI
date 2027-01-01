@@ -2957,3 +2957,172 @@ body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+
+/* ==================== Futures Search & Favorite Stars ==================== */
+.tv-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tv-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.12s ease, background 0.12s ease, transform 0.1s ease;
+}
+
+.tv-star-btn:hover {
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+}
+
+.tv-star-btn.starred {
+  color: #f59e0b;
+}
+
+.tv-topbar-star {
+  width: 26px;
+  height: 26px;
+}
+
+.tv-watch-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tv-watch-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 10px 4px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--tv-bg);
+  border: 1px solid var(--tv-border);
+}
+
+.tv-watch-search:focus-within {
+  border-color: var(--tv-accent);
+}
+
+.tv-watch-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: #f0f3fa;
+  font-size: 11.5px;
+}
+
+.tv-watch-tabs,
+.tv-symbol-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px 6px;
+  border-bottom: 1px solid var(--tv-border);
+}
+
+.tv-watch-tab,
+.tv-symbol-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tv-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tv-watch-tab:hover,
+.tv-symbol-tab:hover {
+  background: var(--tv-surface-2);
+  color: var(--tv-text);
+}
+
+.tv-watch-tab.active,
+.tv-symbol-tab.active {
+  background: rgba(41, 98, 255, 0.16);
+  border-color: rgba(41, 98, 255, 0.45);
+  color: #82aaff;
+}
+
+.tv-symbol-tabs {
+  padding: 8px 14px;
+  gap: 6px;
+}
+
+.tv-symbol-tab {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.tv-symbol-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tv-perp-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  vertical-align: middle;
+}
+
+.tv-perp-badge.spot {
+  background: rgba(41, 98, 255, 0.18);
+  color: #82aaff;
+}
+
+.tv-watch-row {
+  cursor: pointer;
+}
+
+.tv-watch-sym {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tv-symbol-row {
+  cursor: pointer;
+}
+
+@keyframes tv-spin-kf {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tv-spin {
+  animation: tv-spin-kf 0.9s linear infinite;
+}
+
+@media (max-width: 540px) {
+  .tv-topbar-star {
+    width: 24px;
+    height: 24px;
+  }
+}
